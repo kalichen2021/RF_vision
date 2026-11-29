@@ -1,7 +1,14 @@
+from __future__ import annotations
+
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+if TYPE_CHECKING:            # 仅供类型检查：运行时不导入（worker 里也不要加载 torch）
+  import torch
+  from src.training.train import Trainer
 
 # 本模块会被 DataLoader 的 spawn worker 以 __main__ / __mp_main__ 方式 import。
 # 顶层只保留标准库：torch / torchvision / configs / model 全部延迟到函数内部。
@@ -50,10 +57,12 @@ def build_loaders(batch_size: int | None = None,
   pin = bool(tc.PIN_MEMORY and torch.cuda.is_available())
   prefetch = int(tc.PREFETCH_FACTOR)
   if num_workers > 0:
-    # 排队上限保护：float32 张量 = batch*3*384*384*4 字节，batch=48 时约 85MB，
-    # workers * prefetch 个队列 + 拷贝会吃掉 1~3GB，这里给到 ~3GB 预算，
-    # 保证 NUM_WORKERS=10 时 PREFETCH_FACTOR=2 不会被默默压成 1
-    per_batch = batch_size * 3 * 384 * 384 * 4
+    # 排队上限保护：float32 张量 = batch*3*H*W*4 字节（H/W 取 TrainingConfig.IMG_SIZE）。
+    # workers * prefetch 个队列 + pinned 拷贝会吃掉 1~3GB，这里给到 ~3GB 预算，
+    # 保证 NUM_WORKERS=10 时 PREFETCH_FACTOR=2 不会被默默压成 1。
+    # 注意这里必须读 IMG_SIZE 而不是写死 384，否则切 640 会低估 2.8 倍内存。
+    img_h, img_w = (int(v) for v in tc.IMG_SIZE)
+    per_batch = batch_size * 3 * img_h * img_w * 4
     budget = max(1, int(3.0e9 // max(per_batch, 1)))
     prefetch = max(1, min(prefetch, budget // num_workers))
   common = dict(
