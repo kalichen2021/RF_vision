@@ -1,32 +1,32 @@
 {
-  "ckpt": "D:\\ProgramData\\Windows\\Desktop\\workspace\\增援未来\\dev\\models\\ckpt_20261126_001353_761.pt",
-  "saved_at": "2026-11-26 00:58:27",
-  "epochs_run": 23,
+  "ckpt": "D:\\workspace\\RF_vision\\models\\ckpt_20261129_043937_178.pt",
+  "saved_at": "2026-11-29 05:41:32",
+  "epochs_run": 7,
   "best_metric": {
     "name": "val loss",
-    "value": 0.063769
+    "value": 0.244652
   },
-  "records": "D:\\ProgramData\\Windows\\Desktop\\workspace\\增援未来\\dev\\dataset\\log\\train\\train_20261126_001353_761_finetune.json",
+  "records": "D:\\workspace\\RF_vision\\dataset\\log\\train\\train_20261129_043937_178_finetune.json",
   "trainer": {
-    "ckpt": "D:\\ProgramData\\Windows\\Desktop\\workspace\\增援未来\\dev\\models\\ckpt_20261126_001353_761.pt",
+    "ckpt": "D:\\workspace\\RF_vision\\models\\ckpt_20261129_043937_178.pt",
     "device": "cuda",
     "epochs": 25,
     "lr_init": 0.0001,
     "optimizer": "Adam",
     "scheduler": "ReduceLROnPlateau",
     "amp": true,
-    "trainable_params": 905683,
-    "total_params": 905683,
+    "trainable_params": 1053523,
+    "total_params": 1053523,
     "val_interval": 1,
     "early_stopping_patience": 4,
-    "best_metric": 0.0637688653188802
+    "best_metric": 0.24465181727609234
   },
   "training_config": {
     "SELECT_IMGSET_ID": "0",
     "EPOCHS_HEAD": 15,
     "EPOCHS_FINETUNE": 25,
-    "BATCH_SIZE": 48,
-    "NUM_WORKERS": 10,
+    "BATCH_SIZE": 24,
+    "NUM_WORKERS": 4,
     "PREFETCH_FACTOR": 2,
     "PIN_MEMORY": true,
     "USE_AMP": true,
@@ -47,7 +47,9 @@
     "IMG_SIZE": [
       640,
       640
-    ]
+    ],
+    "FEAT_STRIDE": 4,
+    "HM_RADIUS": 1
   },
   "preprocess_config": {
     "SAMPLE_GEN_NUM": 20000,
@@ -66,8 +68,31 @@
     "ENV_CROP_SQUARE": true,
     "DISTORTION": [
       0.0,
-      0.008
+      0.01
     ],
+    "POSE_RESAMPLE": true,
+    "POSE_DISTANCE": [
+      7.5,
+      9.0
+    ],
+    "POSE_ROT_X": [
+      -25,
+      25
+    ],
+    "POSE_ROT_Y": [
+      -70,
+      70
+    ],
+    "POSE_ROT_Z": [
+      -20,
+      20
+    ],
+    "POSE_AREA_JITTER": [
+      0.9,
+      1.1
+    ],
+    "POSE_AREA_MODE": "natural",
+    "POSE_BLEND": 1.0,
     "GEN_WORKERS": 8,
     "GLYPH_POOL_FACTOR": 4,
     "NORMALIZE": [
@@ -139,9 +164,9 @@
   },
   "stage": "finetune",
   "dataset": {
-    "dir": "D:\\ProgramData\\Windows\\Desktop\\workspace\\增援未来\\dev\\dataset\\processed\\20261125_212831_641",
-    "name": "20261125_212831_641",
-    "labels": "D:\\ProgramData\\Windows\\Desktop\\workspace\\增援未来\\dev\\dataset\\processed\\20261125_212831_641\\labels.json",
+    "dir": "D:\\workspace\\RF_vision\\dataset\\processed\\20261128_170714_843",
+    "name": "20261128_170714_843",
+    "labels": "D:\\workspace\\RF_vision\\dataset\\processed\\20261128_170714_843\\labels.json",
     "n_train": 16000,
     "n_val": 4000
   },

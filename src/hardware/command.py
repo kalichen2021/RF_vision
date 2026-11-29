@@ -11,6 +11,11 @@ MAX_DATA = 0x40
 CMD_HOME, CMD_SET_ZERO = 0x05, 0x06
 CMD_ENABLE = 0x07
 CMD_SOFT_HOME = 0x08
+CMD_QUERY_ARRIVE = 0x09     # 查询某轴是否已到位，应答 0x89
+CMD_STOP = 0x0A             # 两轴立即停止（Emm_V5 0xFE），应答 0x8A
+CMD_RESET_CLOG = 0x0D       # 解除堵转保护 + 重新使能，应答 0x8D
+CMD_VEL_TEST = 0x0E         # 速度模式测试（排查位置模式不动），应答 0x8E
+CMD_ENC_CAL = 0x0F          # 触发编码器校准（必须空载！），应答 0x8F
 
 
 STATUS = {
@@ -22,6 +27,8 @@ STATUS = {
     0x05: 'ERR_SELFTEST',
     0x06: 'ERR_ENABLE',
     0x07: 'ERR_SOFT_HOME',
+    0x08: 'ERR_TIMEOUT',
+    0x09: 'ERR_BUSY',
 }
 
 _seq = 0
@@ -66,14 +73,20 @@ def hexs(b: bytes) -> str:
   return ' '.join(f'{x:02X}' for x in b)
 
 
-print('yaw 90.0°  :', hexs(frame_yaw(90.0, seq=1)))
-print('pitch 45.5°:', hexs(frame_pitch(45.5, seq=1)))
-
-
 PORT = 'COM4'      # 改成设备管理器里 USB-TTL 的串口号
 BAUD = 115200
 
 ser = None
+
+
+def open_port(port, baud):
+  """打开串口并绑定到本模块的全局 ser，供 send() 使用"""
+  global ser
+  ser = serial.Serial(port, baud, timeout=0.2)
+  time.sleep(0.2)
+  ser.reset_input_buffer()
+  print(f'已打开 {port} @ {baud}')
+  return ser
 
 
 def parse_all(buf: bytearray):
@@ -122,21 +135,17 @@ def describe(frames):
     print(f'ACK cmd=0x{cmd:02X} seq={seq:3d} len={len(data):d} -> {name}')
 
 
-# 自测：把应答帧自己解一遍
-_buf = bytearray(bytes([HEAD1, HEAD2, 0x81, 0x01, 0x01, 0x00, 0x00, TAIL]))
-describe(parse_all(_buf))
 
 
 
-
-
-def send(frame: bytes, timeout=0.5):
+def send(frame: bytes, timeout=0.5, verbose=True):
   """发一帧并等待应答，返回 [(cmd, seq, data)]"""
   if ser is None:
     raise RuntimeError('请先 open_port()')
   ser.write(frame)
   ser.flush()
-  print('TX:', hexs(frame))
+  if verbose:
+    print('TX:', hexs(frame))
 
   buf = bytearray()
   deadline = time.time() + timeout
@@ -148,15 +157,190 @@ def send(frame: bytes, timeout=0.5):
   return []
 
 
+DRIVE_STATUS = {
+    0x01: '已执行',
+    0x02: '已接收',
+    0xE2: '参数错误',
+    0xEE: '命令错误',
+}
 
-def move(axis: str, deg: float, waiting=True, timeout=10.0):
-  """axis: 'yaw' / 'pitch'，deg: 0~360 度"""
+
+def query_arrived(axis: str, timeout=0.3):
+  """查询某轴是否已经转到目标位置（固件命令 0x09 → 应答 0x89）。
+
+  返回：
+    (arrived, err, cpos, ack)  arrived=bool，err=目标脉冲-当前脉冲，
+                               cpos=驱动器实时位置(无效为 None)，
+                               ack=(驱动器最近应答的功能码, 状态字节)
+    'unsupported'              固件是旧版，不认识 0x09
+    ('err', status)            本轮查询失败（0x08 驱动器超时 / 0x09 忙）
+    None                       完全没收到应答
+  """
+  idx = 1 if axis == 'pitch' else 0
+  frames = send(build_frame(CMD_QUERY_ARRIVE, bytes([idx])), timeout=timeout,
+                verbose=False)
+  if not frames:
+    return None
+
+  cmd, seq, data = frames[0]
+  if cmd != (CMD_QUERY_ARRIVE | 0x80):
+    return None
+
+  if len(data) == 1:                 # 错误 ACK
+    if data[0] == 0x04:              # ERR_CMD：旧固件没有这条命令
+      return 'unsupported'
+    return ('err', data[0])
+
+  if len(data) >= 11:                # flags | err(4) | cpos(4) | posStatus | enStatus
+    flags = data[0]
+    err = struct.unpack('>i', data[1:5])[0]
+    cpos = struct.unpack('>i', data[5:9])[0] if (flags & 0x02) else None
+    return (bool(flags & 0x01), err, cpos, (data[9], data[10]))
+
+  if len(data) >= 9:                 # 上一版：flags | err(4) | cpos(4)
+    flags = data[0]
+    err = struct.unpack('>i', data[1:5])[0]
+    cpos = struct.unpack('>i', data[5:9])[0] if (flags & 0x02) else None
+    return (bool(flags & 0x01), err, cpos, None)
+
+  if len(data) >= 5:                 # 旧格式：arrived | err(4)
+    return (data[0] != 0, struct.unpack('>i', data[1:5])[0], None, None)
+
+  return None
+
+
+def move(axis: str, deg: float, wait=True, timeout=2, poll=0.02):
+  """axis: 'yaw' / 'pitch'，deg: 0~360 度
+
+  wait=True 时本函数会阻塞，直到驱动器真的到了目标位置
+  （固件用 0x36 读实时位置，|目标脉冲 - 当前脉冲| <= 到位窗口才回 arrived=1）。
+
+  返回: 动作命令的 ACK 列表（send() 的结果），失败返回 None。
+  """
   frame = frame_yaw(deg) if axis == 'yaw' else frame_pitch(deg)
   ack = send(frame)
+  if not ack:
+    print('!! 没收到应答：检查接线 / 波特率 / STM32 是否在跑协议模式')
+    return None
+  describe(ack)
+
+  cmd, seq, data = ack[0]
+  if data and data[0] != 0:        # 固件拒绝（角度超范围 / CAN 发不出去 …）
+    return ack
+
+  if not wait:
+    return ack
+
+  # 轮询“到位”状态，直到超时
+  t0 = time.time()
+  first = True
+  last_err = None
+  shown = None
+  while time.time() - t0 < timeout:
+    res = query_arrived(axis)
+
+    if res == 'unsupported':
+      print('!! 固件不支持到位查询(0x09)，请先更新 RF_hardware 固件；本次不再等待')
+      return ack
+    if res is None:
+      time.sleep(poll)
+      continue
+    if isinstance(res, tuple) and res[0] == 'err':
+      if first:
+        print(f'   {axis} 到位查询失败: {STATUS.get(res[1], hex(res[1]))}')
+        first = False
+      time.sleep(poll)               # ERR_TIMEOUT / ERR_BUSY：下一轮再问
+      continue
+
+    arrived, err, cpos, ack = res
+    last_err = err
+    if (arrived, err, cpos) != shown:          # 只在变化时打印，避免刷屏
+      ack_text = ''
+      if ack:
+        pos_st, en_st = ack
+        ack_text = (f" pos=0x{pos_st:02X}({DRIVE_STATUS.get(pos_st, '?')})"
+                    f" en=0x{en_st:02X}({DRIVE_STATUS.get(en_st, '?')})")
+      print(f'   {axis}: arrived={int(arrived)} err={err} cpos={cpos}{ack_text}')
+      shown = (arrived, err, cpos)
+      first = False
+    if arrived:
+      if cpos is None:
+        print(f'   ! {axis} 没有真实的实时位置回读，本次“到位”是按运动时长估算的')
+      return ack
+    time.sleep(poll)
+
+  print(f'!! {axis} 等待到位超时（{timeout:.1f}s）'
+        f'，最后状态 err={last_err if last_err is not None else "未知"} 脉冲，自动急停')
+  stop()
+  return ack
+
+
+def stop():
+  """两轴立即停止（驱动器 Emm_V5 0xFE，固件会重发几次）。"""
+  ack = send(build_frame(CMD_STOP, bytes([0x00])))
   if ack:
     describe(ack)
   else:
-    print('!! 没收到应答：检查接线 / 波特率 / STM32 是否在跑协议模式')
+    print('!! 急停命令没收到应答')
+  return ack
+
+
+def reset_clog():
+  """解除两台驱动器的堵转保护，并重新使能。
+
+  用途：堵转保护生效后，所有位置命令都会被忽略，
+       电机看起来“怎么发都不动”。
+  """
+  ack = send(build_frame(CMD_RESET_CLOG, bytes([0x00])))
+  if ack:
+    describe(ack)
+  else:
+    print('!! 解除堵转保护命令没收到应答')
+  return ack
+
+
+def vel_test(axis: str, rpm=30, direction=0, seconds=1.0):
+  """让某轴以速度模式转一小会儿（不依赖位置闭环/编码器），用于排查。
+
+  能转 -> 电机、接线、使能都正常，问题在位置闭环/编码器；
+  不能转 -> 电机/驱动/接线问题。转完自动 stop()。
+  """
+  idx = 1 if axis == 'pitch' else 0
+  data = bytes([idx, 1 if direction else 0]) + struct.pack('>H', rpm)
+  ack = send(build_frame(CMD_VEL_TEST, data))
+  if ack:
+    describe(ack)
+  else:
+    print('!! 速度模式命令没收到应答')
+    return ack
+
+  time.sleep(seconds)
+  stop()
+  return ack
+
+
+def encoder_cal(axis: str, wait=6.0):
+  """触发驱动器编码器校准（Emm_V5 0x06 0x45 0x6B）。
+
+  ⚠ 必须先把电机从负载上拆下（空载）！带负载校准会把错误数据写进去。
+  校准期间电机会自动正反转，不要断电、不要触碰。
+
+  用途：位置模式下电机不动、实时位置恒为 0（闭环建不起来）时恢复。
+  """
+  idx = 1 if axis == 'pitch' else 0
+  ack = send(build_frame(CMD_ENC_CAL, bytes([idx])))
+  if not ack:
+    print('!! 编码器校准命令没收到应答')
+    return None
+  describe(ack)
+
+  print(f'   {axis} 编码器校准中，等 {wait:.0f} 秒（电机可能自动正反转）…')
+  time.sleep(wait)
+
+  # 校准完成后重新使能，并读一下位置，确认反馈非 0
+  set_enable(True)
+  res = query_arrived(axis)
+  print(f'   {axis} 校准后查询: {res}')
   return ack
 
 
@@ -311,3 +495,12 @@ def soft_home():
   else:
     print('!! 没收到应答')
   return ack
+
+
+if __name__ == '__main__':
+  # 自测：只验证帧格式和解析，不需要接串口
+  print('yaw 90.0°  :', hexs(frame_yaw(90.0, seq=1)))
+  print('pitch 45.5°:', hexs(frame_pitch(45.5, seq=1)))
+
+  _buf = bytearray(bytes([HEAD1, HEAD2, 0x81, 0x01, 0x01, 0x00, 0x00, TAIL]))
+  describe(parse_all(_buf))

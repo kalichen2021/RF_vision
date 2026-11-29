@@ -10,7 +10,8 @@ import pytest
 
 matplotlib.use("Agg")            # 测试环境没有显示器
 
-from src.training.plot import (history_summary, load_history, plot_history,
+from src.training.plot import (concat_run_series, history_summary, load_history,
+                               plot_comparison, plot_history, run_summary,
                                stage_series)
 
 
@@ -76,3 +77,42 @@ def test_plot_history_returns_figure_with_8_panels() -> None:
   assert len(fig.axes) == 8
   labels = [t.get_text() for t in fig.axes[0].get_legend().get_texts()]
   assert "head 训练" in labels and "finetune 验证" in labels
+
+
+def test_concat_run_series_renumbers_epochs() -> None:
+  """head(2 轮) + finetune(2 轮) 拼成 1..4 的连续 epoch"""
+  s = concat_run_series([_fake_history(), _fake_history()])
+  assert s["epoch"].tolist() == [1.0, 2.0, 3.0, 4.0]
+  assert s["train_loss"].size == 4
+  assert s["val_loss"][-1] == pytest.approx(0.58)
+
+
+def test_run_summary_picks_best_across_stages() -> None:
+  better = _fake_history()
+  better["epochs"][1]["val"]["loss"] = 0.10      # finetune 更好
+  r = run_summary([_fake_history(), better])
+  assert r["epochs"] == 4
+  assert r["best_val"] == pytest.approx(0.10)
+  assert r["best_epoch"] == 2
+
+
+def test_plot_comparison_returns_figure_with_8_panels() -> None:
+  fig = plot_comparison([[_fake_history()], [_fake_history()]],
+                        ["runA", "runB"])
+  assert len(fig.axes) == 8
+  # 图例统一放 figure 顶部（不在每个子图里重复）
+  assert fig.legends, "缺少统一图例"
+  labels = [t.get_text() for t in fig.legends[0].get_texts()]
+  assert any("runA" in t for t in labels)
+  assert any("runB" in t for t in labels)
+  # 图例带最终名次（#1 …）
+  assert all(t.startswith("#") for t in labels)
+
+
+def test_plot_comparison_scales_with_many_runs() -> None:
+  """多次训练时画布要自动增高、图例包含全部条目（不挤在一起）"""
+  runs = [[_fake_history()] for _ in range(20)]
+  names = [f"run{i:02d}" for i in range(20)]
+  fig = plot_comparison(runs, names)
+  assert fig.get_figheight() > 10          # 默认 8.6 + 多行摘要
+  assert len(fig.legends[0].get_texts()) == 20

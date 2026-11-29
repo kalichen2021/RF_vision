@@ -21,12 +21,14 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any, Sequence
 
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.figure import Figure
+from matplotlib.lines import Line2D
 
 from src.utils.plotting import setup_cjk_font
 
@@ -281,4 +283,255 @@ def plot_history(histories: Sequence[dict],
                + (f"    ckpt: {', '.join(sorted(ckpts))}" if ckpts else ""),
                fontsize=13)
   fig.tight_layout(rect=(0, 0, 1, 0.96))
+  return fig
+
+
+# ---------------------------------------------------------------- 多次训练对比
+
+# 不同 run 的配色（比阶段配色多，便于同时对比多次训练）
+_RUN_COLORS: tuple[str, ...] = (
+    "#4C78A8", "#F58518", "#54A24B", "#E45756", "#72B7B2",
+    "#B279A2", "#EECA3B", "#9D755D", "#BAB0AC", "#8C564B",
+)
+# 超过颜色数后再叠加线型 / 标记，保证 >10 次训练时仍两两可区分
+_LINESTYLES: tuple[str, ...] = ("-", "--", "-.", ":")
+_RUN_MARKERS: tuple[str, ...] = ("o", "s", "^", "D", "v", "P", "X", "*")
+
+
+def _run_style(idx: int) -> tuple[str, str, str]:
+  """第 idx 次训练对应的 (颜色, 线型, 标记)。"""
+  color = _RUN_COLORS[idx % len(_RUN_COLORS)]
+  ls = _LINESTYLES[(idx // len(_RUN_COLORS)) % len(_LINESTYLES)]
+  mk = _RUN_MARKERS[idx % len(_RUN_MARKERS)]
+  return color, ls, mk
+
+
+def concat_run_series(stages: Sequence[dict]) -> dict[str, np.ndarray]:
+  """把一次训练的各阶段（head → finetune）拼成一条连续曲线。
+
+  Args:
+      stages: 按训练顺序排列的阶段记录（`load_history` 的返回值）。
+
+  Returns:
+      与 :func:`stage_series` 同键的数组，但 epoch 从 1 重新连续编号；
+      没有记录时返回空 dict。
+  """
+  if not stages:
+    return {}
+  series = [stage_series(h) for h in stages]
+  out = {k: np.concatenate([s[k] for s in series]) for k in series[0]}
+  # 各阶段的 epoch 都从 1 开始，直接拼会重复；按总轮数重新编号
+  out["epoch"] = np.arange(1, out["train_loss"].size + 1, dtype=float)
+  return out
+
+
+def run_summary(stages: Sequence[dict]) -> dict:
+  """一次训练（可能含多个阶段）的整体摘要。"""
+  rows = history_summary(stages)
+  best = min((r["best_val"] for r in rows if np.isfinite(r["best_val"])),
+             default=float("nan"))
+  best_epoch = float("nan")
+  for r in rows:
+    if np.isfinite(r["best_val"]) and r["best_val"] == best:
+      best_epoch = r["best_epoch"]
+      break
+  return {
+      "epochs": sum(r["epochs_run"] for r in rows),
+      "best_val": best,
+      "best_epoch": best_epoch,
+      "final_val": rows[-1]["final_val"] if rows else float("nan"),
+      "final_train": rows[-1]["final_train"] if rows else float("nan"),
+      "seconds": sum(r["total_seconds"] for r in rows),
+      "data_wait_ratio": (
+          sum(r["data_wait_ratio"] * r["total_seconds"] for r in rows)
+          / max(sum(r["total_seconds"] for r in rows), 1e-9)),
+      "ckpt": rows[-1]["ckpt"] if rows else "",
+  }
+
+
+def plot_comparison(runs: Sequence[Sequence[dict]],
+                    labels: Sequence[str] | None = None,
+                    figsize: tuple[float, float] | None = None) -> Figure:
+  """把多次训练叠在同一坐标轴上对比（每次训练 = 若干阶段的连续曲线）。
+
+  布局随训练次数自动放大：曲线用 2×3 面板；图例统一放顶部（不在每个子图
+  里重复）；底部「最优 val loss 条形图 + 摘要」按多次训练分多列排。颜色用
+  ``_RUN_COLORS`` 循环，超过 12 次时再叠加线型（实线 / 虚线 / 点划线），
+  保证同一张图里每条线仍可区分。
+
+  Args:
+      runs: 每个元素是一次训练的阶段列表，如
+          ``[[head_hist, finetune_hist], [head_hist], ...]``。
+      labels: 每次训练的名字（图例用）；None 时用 ``run1 / run2 …``。
+      figsize: 画布尺寸（英寸）；None 时按次数自动计算。
+
+  Returns:
+      matplotlib Figure（不保存、不显示）。
+  """
+  if not runs:
+    raise ValueError("plot_comparison 至少需要一次训练记录")
+  setup_cjk_font()
+  n = len(runs)
+  names = list(labels or [f"run{i + 1}" for i in range(n)])
+  data = [concat_run_series(r) for r in runs]
+
+  # ---- 布局：底部按「每列 4 次训练」增高 / 加列，避免挤成一团
+  per_col = max(1, math.ceil(n / 4))
+  sum_cols = max(1, math.ceil(n / per_col))
+  width = figsize[0] if figsize else max(18.0, 9.0 + sum_cols * 2.2)
+  height = figsize[1] if figsize else 8.6 + max(0, per_col - 1) * 1.5
+
+  fig = plt.figure(figsize=(width, height))
+  outer = fig.add_gridspec(
+      3, 12, height_ratios=(1.0, 1.0, max(0.9, 0.6 * per_col)),
+      hspace=0.55, wspace=0.32)
+  top = outer[0:2, :].subgridspec(2, 3)
+  ax_tr = fig.add_subplot(top[0, 0])
+  ax_val = fig.add_subplot(top[0, 1])
+  ax_hm = fig.add_subplot(top[0, 2])
+  ax_cls = fig.add_subplot(top[1, 0])
+  ax_lr = fig.add_subplot(top[1, 1])
+  ax_gpu = fig.add_subplot(top[1, 2])
+  ax_best = fig.add_subplot(outer[2, 0:4])
+  ax_text = fig.add_subplot(outer[2, 4:12])
+
+  styles: list[tuple[str, str, str]] = []
+  # 末尾值（用于在每个子图右侧标名次）；没验证曲线的用 nan
+  ends: dict[str, list[tuple[float, float]]] = {
+      "tr": [], "val": [], "hm": [], "cls": [], "lr": [], "gpu": []}
+  for idx, (name, s) in enumerate(zip(names, data)):
+    color, ls, mk = _run_style(idx)
+    styles.append((color, ls, mk))
+    x = s["epoch"]
+    me = max(1, len(x) // 8)          # 稀疏打点：同色多条时靠标记形状区分
+    ax_tr.plot(x, s["train_loss"], color=color, ls=ls, lw=1.6,
+               marker=mk, markevery=me, ms=3)
+    ax_val.plot(x, s["val_loss"], color=color, ls=ls, lw=1.6,
+                marker=mk, markevery=me, ms=3)
+    ax_hm.plot(x, s["val_heatmap"], color=color, ls=ls, lw=1.3)
+    ax_cls.plot(x, s["val_cls"], color=color, ls=ls, lw=1.3)
+    ax_lr.plot(x, s["lr"], color=color, ls=ls, lw=1.3, marker=mk,
+               markevery=me, ms=3)
+    ax_gpu.plot(x, s["gpu_ratio"] * 100.0, color=color, ls=ls, lw=1.3,
+                marker=mk, markevery=me, ms=3)
+
+    for key, arr in (("tr", s["train_loss"]), ("val", s["val_loss"]),
+                     ("hm", s["val_heatmap"]), ("cls", s["val_cls"]),
+                     ("lr", s["lr"]),
+                     ("gpu", s["gpu_ratio"] * 100.0)):
+      finite = np.isfinite(arr)
+      if finite.any():
+        j = int(np.where(finite)[0][-1])
+        ends[key].append((float(x[j]), float(arr[j])))
+      else:
+        ends[key].append((float("nan"), float("nan")))
+
+    val = s["val_loss"]
+    if np.isfinite(val).any():
+      j = int(np.nanargmin(val))
+      ax_val.scatter([x[j]], [val[j]], marker="*", s=130, color=color,
+                     edgecolor="black", zorder=5)
+
+  # 最终名次（按末轮验证 loss，缺失时退回训练 loss）
+  finals = [s["final_val"] if np.isfinite(s["final_val"]) else s["final_train"]
+            for s in (run_summary(r) for r in runs)]
+  order_final = sorted(range(n), key=lambda i: (
+      np.inf if not np.isfinite(finals[i]) else finals[i]))
+  rank = [0] * n
+  for pos, i in enumerate(order_final):
+    rank[i] = pos + 1
+
+  def _mark_ranks(ax, pts: list[tuple[float, float]],
+                  direction: int = 0) -> None:
+    """在曲线末端标 #名次
+
+    ``direction``：0 = 居中铺开；+1 = 整体向上（端点靠底时用）；
+    -1 = 整体向下（端点靠顶时用），避免标签跑出坐标区盖住轴标题。
+    """
+    valid = [(i, p) for i, p in enumerate(pts) if np.isfinite(p[1])]
+    valid.sort(key=lambda t: t[1][1])
+    for k, (i, p) in enumerate(valid):
+      if direction > 0:
+        dy = 3.0 + k * 9.0
+      elif direction < 0:
+        dy = -3.0 - k * 9.0
+      else:
+        dy = (k - (len(valid) - 1) / 2.0) * 9.0
+      ax.annotate(f"#{rank[i]}", xy=p, xytext=(4, dy),
+                  textcoords="offset points", fontsize=7,
+                  color=styles[i][0], fontweight="bold", va="center",
+                  clip_on=False)
+
+  for ax, title in ((ax_tr, "总 Loss（训练）"), (ax_val, "总 Loss（验证，星＝最优）"),
+                    (ax_hm, "Heatmap（验证）"), (ax_cls, "Classification（验证）"),
+                    (ax_lr, "学习率"), (ax_gpu, "GPU 忙的比例")):
+    ax.set_title(title)
+    ax.grid(alpha=0.3)
+  # 只给第二行标 x 轴：第一行的 xlabel / 刻度会和下一行标题撞在一起
+  for ax in (ax_tr, ax_val, ax_hm):
+    ax.tick_params(labelbottom=False)
+  for ax in (ax_cls, ax_lr, ax_gpu):
+    ax.set_xlabel("epoch（一次训练的连续轮次）")
+  ax_gpu.set_ylim(0, 105)
+  ax_gpu.axhline(90, color="#C44E52", ls="--", lw=1)
+  _maybe_log(ax_tr, [s["train_loss"] for s in data])
+  _maybe_log(ax_val, [s["val_loss"] for s in data])
+
+  # 每个子图右端都标上最终名次（#1 = 末轮验证 loss 最小）
+  for ax, key, direction in ((ax_tr, "tr", 0), (ax_val, "val", 0),
+                             (ax_hm, "hm", 0), (ax_cls, "cls", 1),
+                             (ax_lr, "lr", 0), (ax_gpu, "gpu", -1)):
+    _mark_ranks(ax, ends[key], direction)
+
+  # 统一图例（顶部，带名次）；超过 6 条自动换行
+  handles = [Line2D([0], [0], color=color, ls=ls, marker=mk, ms=3,
+                    lw=1.8, label=f"#{rank[i]} {names[i]}")
+             for i, (color, ls, mk) in enumerate(styles)]
+  fig.legend(handles=handles, loc="upper center",
+             ncol=min(n, 6), fontsize=8, frameon=False,
+             bbox_to_anchor=(0.5, 0.955))
+
+  # 末轮验证 loss 横向条形图：和名次依据一致，直接看出差距
+  if n <= 12:
+    bar_names = [f"#{rank[i]} {names[i]}" for i in order_final][::-1]
+    bar_vals = [0.0 if not np.isfinite(finals[i]) else finals[i]
+                for i in order_final][::-1]
+    ax_best.barh(range(len(bar_names)), bar_vals,
+                 color=[styles[i][0] for i in order_final][::-1])
+    fs = max(6, 9 - n * 0.2)
+    for y, v in enumerate(bar_vals):
+      ax_best.text(v, y, f" {v:.4f}", va="center", fontsize=fs)
+    ax_best.set_yticks(range(len(bar_names)))
+    ax_best.set_yticklabels(bar_names, fontsize=fs)
+    ax_best.set_title("末轮验证 Loss（名次依据，越小越好）")
+    ax_best.grid(alpha=0.3, axis="x")
+  else:
+    ax_best.axis("off")
+    ax_best.text(0.5, 0.5, f"{n} 次训练：最优 val loss 见右侧摘要",
+                 ha="center", va="center", transform=ax_best.transAxes,
+                 fontsize=9)
+
+  # 摘要：按 sum_cols 列 × per_col 行铺开，避免单列文字溢出画布
+  fs = max(6, 9 - 0.35 * per_col)
+  for i, (name, stages) in enumerate(zip(names, runs)):
+    r = run_summary(stages)
+    block = [f"#{rank[i]} {name}",
+             f"总轮数: {r['epochs']}",
+             f"末轮: {r['final_train']:.4f} / {r['final_val']:.4f}"]
+    if np.isfinite(r["best_val"]):
+      block.append(f"最优: {r['best_val']:.4f} @ {r['best_epoch']:.0f}")
+    block.append(f"耗时: {r['seconds'] / 60:.1f} min"
+                 f" (等数据 {r['data_wait_ratio'] * 100:.0f}%)")
+    col, row = divmod(i, per_col)
+    x = col / sum_cols
+    y = 1.0 - row / per_col
+    ax_text.text(x, y, "\n".join(block), va="top", ha="left",
+                 fontsize=fs, transform=ax_text.transAxes)
+  ax_text.axis("off")
+  ax_text.set_title("摘要")
+
+  fig.suptitle(f"多次训练对比（{n} 次，#名次按末轮验证 loss 排序）",
+               fontsize=13, y=0.995)
+  # 用了 GridSpec + figure 级图例，tight_layout 会告警；手动留出顶部图例空间
+  fig.subplots_adjust(top=0.86, bottom=0.06, left=0.05, right=0.98)
   return fig

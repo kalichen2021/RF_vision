@@ -8,6 +8,10 @@
     python src/cli/train_plot.py                 # 最新一次训练（head + finetune 自动配对）
     python src/cli/train_plot.py --list          # 列出所有训练记录
     python src/cli/train_plot.py --uuid 20261124_202633_404
+    python src/cli/train_plot.py --uuid A --uuid B   # 对比两次训练
+    python src/cli/train_plot.py --last 3        # 对比最近 3 次
+    python src/cli/train_plot.py --all           # 对比全部 + 每次各存一张
+    python src/cli/train_plot.py --all --each    # 显式要求每次训练都单独出图
     python src/cli/train_plot.py -f a_head.json -f a_finetune.json
     python src/cli/train_plot.py --no-show       # 只存图（默认存 dataset/log/train/plots/）
 """
@@ -25,7 +29,8 @@ import matplotlib
 from rich.console import Console
 
 from configs.path import PathConfig
-from src.training.plot import history_summary, load_history, plot_history
+from src.training.plot import (history_summary, load_history, plot_comparison,
+                               plot_history)
 from src.utils.logging_tools import setup_logging
 from src.utils.plotting import save_figure
 
@@ -62,39 +67,48 @@ def list_runs(log_dir: Path | None = None) -> dict[str, dict[str, Path]]:
                      reverse=True))
 
 
-def resolve_files(args: argparse.Namespace, console: Console) -> tuple[list[Path], str]:
-  """决定要画哪些记录文件。
+def resolve_runs(args: argparse.Namespace,
+                 console: Console) -> tuple[list[tuple[str, list[Path]]], str]:
+  """决定要画哪些训练（每次训练 = 一个 UUID + 它的阶段文件）。
 
-  Args:
-      args: 命令行参数（`files` / `uuid`）。
-      console: rich 控制台（用于错误提示）。
+  优先级：``--files`` > ``--all`` > ``--uuid`` > ``--last`` > 默认最新一组。
 
   Returns:
-      `(按阶段排好序的记录文件, 该组训练的 UUID / 标识)`。
-
-  Raises:
-      SystemExit: 找不到可画的记录。
+      `([(uuid, [阶段文件...]), ...], tag)`；tag 用于默认输出文件名。
   """
   if args.files:
     files = [Path(f) for f in args.files]
-    tag = _NAME_RE.match(files[0].name)
-    return files, (tag.group("uuid") if tag else files[0].stem)
+    m = _NAME_RE.match(files[0].name)
+    tag = m.group("uuid") if m else files[0].stem
+    return [(tag, files)], tag
 
   runs = list_runs()
   if not runs:
     console.print(f"[red]没找到训练记录[/] {train_log_dir()}\\train_*.json")
     raise SystemExit(1)
-  if args.uuid:
-    if args.uuid not in runs:
-      console.print(f"[red]没有 UUID 为 {args.uuid} 的记录[/]"
+
+  if args.all:
+    selected = list(runs.items())
+  elif args.uuid:
+    missing = [u for u in args.uuid if u not in runs]
+    if missing:
+      console.print(f"[red]没有这些 UUID 的记录：[/]{', '.join(missing)}"
                     f"，可用 --list 查看")
       raise SystemExit(1)
-    uuid = args.uuid
+    selected = [(u, runs[u]) for u in args.uuid]
+  elif args.last:
+    selected = list(runs.items())[:max(1, int(args.last))]
   else:
-    uuid = next(iter(runs))          # list_runs 已按时间倒序
-  stages = runs[uuid]
-  files = [stages[s] for s in _STAGE_ORDER if s in stages]
-  return files, uuid
+    selected = list(runs.items())[:1]      # list_runs 已按时间倒序
+
+  picked: list[tuple[str, list[Path]]] = []
+  for uuid, stages in selected:
+    files = [stages[s] for s in _STAGE_ORDER if s in stages]
+    if files:
+      picked.append((uuid, files))
+
+  tag = picked[0][0] if len(picked) == 1 else f"compare_{len(picked)}runs"
+  return picked, tag
 
 
 def print_rows(rows: list[dict], console: Console) -> None:
@@ -135,10 +149,18 @@ def main(argv: list[str] | None = None) -> int:
   parser = argparse.ArgumentParser(description="训练日志可视化（曲线 + 摘要）")
   parser.add_argument("-f", "--files", action="append", default=None,
                       help="训练记录 JSON，可重复给多次（head → finetune 顺序）")
-  parser.add_argument("--uuid", default=None, help="按 UUID 选一组（默认最新一组）")
+  parser.add_argument("--uuid", action="append", default=None,
+                      help="按 UUID 选一组，可重复给多次以对比多次训练")
+  parser.add_argument("--all", action="store_true",
+                      help="对比全部训练记录，并为每次训练各存一张图")
+  parser.add_argument("--last", type=int, default=None,
+                      help="只取最近 N 次训练做对比")
+  parser.add_argument("--each", action="store_true",
+                      help="对比模式下额外为每次训练单独存一张 plot_history 图")
   parser.add_argument("--list", action="store_true", help="只列出已有记录，不画图")
   parser.add_argument("-o", "--out", default=None,
-                      help="图片保存路径（默认 dataset/log/train/plots/train_<uuid>.png）")
+                      help="图片保存路径（单次=曲线图，多次=对比图；"
+                           "默认 dataset/log/train/plots/）")
   parser.add_argument("--no-show", action="store_true", help="不弹窗，只保存")
   parser.add_argument("--no-save", action="store_true", help="不保存，只弹窗")
   args = parser.parse_args(argv)
@@ -159,23 +181,59 @@ def main(argv: list[str] | None = None) -> int:
                     f"{max(p.stat().st_mtime for p in stages.values()):.0f}")
     return 0
 
-  files, tag = resolve_files(args, console)
-  try:
-    histories = [load_history(f) for f in files]
-  except (FileNotFoundError, ValueError) as exc:
-    console.print(f"[red]{exc}[/]")
-    return 1
+  runs, tag = resolve_runs(args, console)
+  loaded: list[tuple[str, list[Path], list[dict]]] = []
+  for uuid, files in runs:
+    try:
+      loaded.append((uuid, files, [load_history(f) for f in files]))
+    except (FileNotFoundError, ValueError) as exc:
+      console.print(f"[red]{exc}[/]")
+      return 1
 
-  labels = [f.stem.split("_")[-1] for f in files]     # head / finetune
-  print_rows(history_summary(histories, labels), console)
+  def stage_labels(files: list[Path]) -> list[str]:
+    return [f.stem.split("_")[-1] for f in files]   # head / finetune
 
+  # 摘要：多次训练时每组前面加 UUID 标题
+  multi = len(loaded) > 1
+  for uuid, files, hists in loaded:
+    if multi:
+      console.print(f"[bold cyan]{uuid}[/]")
+    print_rows(history_summary(hists, stage_labels(files)), console)
+
+  out_dir = train_log_dir() / "plots"
+  save_each = bool(args.each or args.all)
+
+  # 单次训练：沿用原来的「阶段连续曲线」图
+  if not multi:
+    uuid, files, hists = loaded[0]
+    fig = plot_history(hists, stage_labels(files))
+    out_path = args.out
+    if out_path is None and not args.no_save:
+      out_path = out_dir / f"train_{tag}.png"
+    saved = save_figure(fig, out_path, show=not args.no_show)
+    if saved is not None:
+      console.print(f"曲线已保存: [bold]{saved}[/]")
+    return 0
+
+  # 多次训练：可选为每次训练单独存图
+  if save_each:
+    for uuid, files, hists in loaded:
+      out_path = None if args.no_save else out_dir / f"train_{uuid}.png"
+      saved = save_figure(plot_history(hists, stage_labels(files)), out_path,
+                          show=False)
+      if saved is not None:
+        console.print(f"单次曲线已保存: [bold]{saved}[/]")
+
+  # 对比图
+  fig = plot_comparison([hists for _, _, hists in loaded],
+                        [uuid for uuid, _, _ in loaded])
   out_path = args.out
   if out_path is None and not args.no_save:
-    out_path = train_log_dir() / "plots" / f"train_{tag}.png"
-  fig = plot_history(histories, labels)
+    # tag 在多组时已经是 compare_<N>runs，不要再加 compare_ 前缀
+    out_path = out_dir / (f"train_{tag}.png" if not multi else f"{tag}.png")
   saved = save_figure(fig, out_path, show=not args.no_show)
   if saved is not None:
-    console.print(f"曲线已保存: [bold]{saved}[/]")
+    console.print(f"对比曲线已保存: [bold]{saved}[/]")
   return 0
 
 
