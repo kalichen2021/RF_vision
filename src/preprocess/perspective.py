@@ -101,6 +101,37 @@ def _shrink_to_bounds(quad: NDArray[np.floating], wh: tuple[int, int],
   return c + d * s
 
 
+def _fit_into_bounds(quad: NDArray[np.floating], wh: tuple[int, int],
+                     margin: float = 1.0) -> NDArray[np.float64]:
+  """把四边形放进画布：优先**平移**（面积不变），装不下时才等比缩小。
+
+  与 `_shrink_to_bounds` 的区别：面积均衡要求缩放后的面积精确命中目标，
+  而缩小会破坏面积。只要四边形本身能装进画布，平移就不会改变面积，
+  所以越界时先整体挪进来，实在比画布还大才退回等比缩小。
+
+  Args:
+      quad: `(4, 2)` 点列。
+      wh: 画布尺寸 `(宽, 高)`。
+      margin: 距边界的留白（像素）。
+
+  Returns:
+      平移（或缩小）后的四边形。
+  """
+  q = np.asarray(quad, dtype=np.float64).copy()
+  w, h = float(wh[0]), float(wh[1])
+  ranges = ((0, margin, max(w - 1.0 - margin, margin)),
+            (1, margin, max(h - 1.0 - margin, margin)))
+  for axis, lo, hi in ranges:
+    amin, amax = float(q[:, axis].min()), float(q[:, axis].max())
+    if amax - amin > hi - lo:          # 比画布还长，平移救不了，只能缩小
+      return _shrink_to_bounds(q, (int(w), int(h)), margin)
+    if amin < lo:
+      q[:, axis] += lo - amin
+    elif amax > hi:
+      q[:, axis] += hi - amax
+  return q
+
+
 def resample_pose(quad: NDArray[np.floating],
                   distance: tuple[float, float] = (3.0, 9.0),
                   rot_x: tuple[float, float] = (0.0, 0.0),
@@ -202,3 +233,64 @@ def resample_pose(quad: NDArray[np.floating],
     return q
 
   return q0
+
+
+def quad_area(quad: NDArray[np.floating]) -> float:
+  """四边形面积（轮廓面积，取绝对值）。
+
+  Args:
+      quad: `(4, 2)` 顶点坐标。
+
+  Returns:
+      面积（像素²）；退化时返回 0。
+  """
+  return float(abs(cv2.contourArea(
+      np.asarray(quad, dtype=np.float32).reshape(-1, 1, 2))))
+
+
+def fit_digit_area(board_quad: NDArray[np.floating],
+                   margin: float | tuple[float, float],
+                   target_area: float,
+                   bounds: tuple[int, int] | None = None,
+                   min_scale: float = 0.35,
+                   max_scale: float = 3.0) -> NDArray[np.float64]:
+  """把板位等比缩放到「数字四边形面积 = target_area」。
+
+  数字四边形由 `inset_quad(board, margin)` 从板位派生，**随板位关于质心等比缩放**
+  （面积按缩放倍率的平方变化），所以只需要按 `sqrt(目标/当前)` 缩放一次板位即可
+  精确命中目标，不依赖「留边比例 ≈ 面积比例」的近似。
+
+  约束：
+
+  - 缩放倍率被夹在 `[min_scale, max_scale]`，避免个别目标把板拉成畸形；
+  - 给出 `bounds` 时越界**优先平移**进画布（面积保持不变），只有比画布还大
+    时才退回等比缩小（贴边且目标过大时面积才会略小于目标）。
+
+  Args:
+      board_quad: 板位四边形 `(4, 2)`。
+      margin: 数字在板内的留边（标量或 `(横, 纵)`），与生成时用的保持一致。
+      target_area: 期望的数字四边形面积（像素²）。
+      bounds: 画布尺寸 `(宽, 高)`；None 表示不做越界收缩。
+      min_scale: 允许的最小缩放倍率。
+      max_scale: 允许的最大缩放倍率。
+
+  Returns:
+      缩放后的板位四边形 `(4, 2)`。
+  """
+  from src.utils.feature_extration import inset_quad
+
+  q = np.asarray(board_quad, np.float64).reshape(4, 2)
+  if target_area <= 0.0:
+    return q
+  digit = inset_quad(q, margin)
+  actual = quad_area(digit)
+  if actual <= 1e-6:
+    return q
+
+  s = float(np.clip(math.sqrt(float(target_area) / actual),
+                    float(min_scale), float(max_scale)))
+  center = q.mean(axis=0)
+  q = center + (q - center) * s
+  if bounds is not None:
+    q = _fit_into_bounds(q, (int(bounds[0]), int(bounds[1])))
+  return q

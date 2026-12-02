@@ -21,6 +21,9 @@ from utils.feature_extration import (
     pick_base_plane,
     pick_contrast,
     quad_perspective_ramp,
+    motion_degrade,
+    motion_kernel,
+    quads_mask,
     segment_quad
 
 )
@@ -44,9 +47,13 @@ font_imgs = [font2img(get_font_path(0), str(i), thickness=1)
              for i in range(10)]
 
 _config = {
-    "distortion": ppcfg.DISTORTION,
+    # 本文件的 TestImgPreProcessor 只验证「掩膜 / 投影」这条链路，
+    # 这里用一个宽松的切分配置，保证在任意一张环境图上都能切出板位。
+    # 若直接沿用 ppcfg.AREA_RANGE（8000~16000）+ 严格长宽比，
+    # 某些环境图会切出 0 块，导致模块级数据为空、用例随机失败。
+    "distortion": (0.1, 0.3),
     "normalize": ppcfg.NORMALIZE,
-    "area_range": ppcfg.AREA_RANGE
+    "area_range": (1000, 30000),
 }
 
 quads = get_flat_quad(env_img)
@@ -308,4 +315,49 @@ class TestPlanarity:
     # 基准平面上的数字保持清晰，且与该处背景保持目标对比度
     assert int(out[308, 108, 0]) == infos[0]["gray"]
     assert abs(infos[0]["gray"] - infos[0]["bg"]) == pytest.approx(127.5, abs=1.0)
+
+
+class TestMotionDegrade:
+  """运动拍摄退化：只作用于数字板区域"""
+
+  def test_kernel_is_normalized(self) -> None:
+    for length, angle in ((1.0, 0.0), (5.0, 0.0), (7.0, 37.0), (3.0, 90.0)):
+      k = motion_kernel(length, angle)
+      assert k.ndim == 2 and k.shape[0] == k.shape[1]
+      assert k.shape[0] % 2 == 1
+      assert float(k.sum()) == pytest.approx(1.0)
+      if length > 1.5:
+        assert int((k > 0).sum()) >= 2
+
+  def test_only_board_region_is_changed(self) -> None:
+    img = np.full((80, 80), 128, np.uint8)
+    quad = np.array([[20.0, 20.0], [60.0, 20.0],
+                     [60.0, 60.0], [20.0, 60.0]])
+    out = motion_degrade(img, [quad], blur_len=0.0, noise_sigma=6.0,
+                         dilate=0, feather=0.0,
+                         rng=np.random.default_rng(0))
+    mask = quads_mask(img.shape, [quad], dilate=0, feather=0.0) > 127
+
+    assert out.shape == img.shape
+    assert np.all(out[~mask] == 128)          # 背景完全不动
+    assert np.any(out[mask] != 128)           # 板区被加噪
+
+  def test_motion_blur_smears_edge_inside_mask(self) -> None:
+    img = np.zeros((100, 100), np.uint8)
+    img[:, 50:] = 255                         # 竖直硬边
+    quad = np.array([[10.0, 10.0], [90.0, 10.0],
+                     [90.0, 90.0], [10.0, 90.0]])
+    out = motion_degrade(img, [quad], blur_len=7.0, angle=0.0,
+                         noise_sigma=0.0, dilate=0, feather=0.0)
+
+    row = out[50]
+    assert np.any((row > 0) & (row < 255))    # 拖影产生过渡带
+    assert np.all(out[:, :10] == 0)           # 掩膜外保持不变
+    assert np.all(out[:, 90:] == 255)
+
+  def test_no_params_returns_original(self) -> None:
+    img = np.full((40, 40), 100, np.uint8)
+    quad = np.array([[5.0, 5.0], [35.0, 5.0], [35.0, 35.0], [5.0, 35.0]])
+    out = motion_degrade(img, [quad], blur_len=0.0, noise_sigma=0.0)
+    assert np.array_equal(out, img)
 

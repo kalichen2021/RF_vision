@@ -68,7 +68,13 @@ def build_pp() -> Preprocess:
       ppcfg.DEFOCUS_MAX_SIGMA, ppcfg.DEFOCUS_PERSPECTIVE,
       ppcfg.BASE_DEPTH, ppcfg.PLANE_TOL,
       ppcfg.BOARD_TONE, ppcfg.BOARD_MARGIN, ppcfg.BOARD_SHADOW,
-      ppcfg.DEFOCUS_SIZE_RATIO)
+      ppcfg.DEFOCUS_SIZE_RATIO,
+      area_balance=ppcfg.AREA_BALANCE, area_bins=ppcfg.AREA_BINS,
+      motion_prob=ppcfg.MOTION_PROB, motion_blur=ppcfg.MOTION_BLUR_RANGE,
+      motion_angle=ppcfg.MOTION_ANGLE_RANGE,
+      motion_noise=ppcfg.MOTION_NOISE_RANGE,
+      motion_dilate=ppcfg.MOTION_MASK_DILATE,
+      motion_feather=ppcfg.MOTION_MASK_FEATHER)
 
 
 def make_font_imgs(count: int | None = None, fonts: list[str] | None = None,

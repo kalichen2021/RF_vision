@@ -15,12 +15,13 @@ from configs.path import PathConfig as pathcfg
 from configs.preprocess_cfg import PreprocessConfig as ppcfg
 from src.utils.debug_tools import cv_show, hstack_images
 from src.utils.feature_extration import (fuse_scene, get_flat_quad, inset_quad,
-                                        segment_quad)
+                                        motion_degrade, segment_quad)
 from src.utils.font_processor import font2img, get_font_path
 from src.utils.geometry import QuadSegment, proj_tran, quad2M
 from src.utils.logging_tools import get_logger
 from src.utils.typing_tools import is_number, random_choose
-from src.preprocess.perspective import resample_pose
+from src.preprocess.area_sampler import AreaSampler
+from src.preprocess.perspective import fit_digit_area, resample_pose
 
 # 本次运行的标识（用作产物目录名）
 _UUID = LogConfig.UUID
@@ -199,7 +200,15 @@ class Preprocess:
                pose_rot_z: tuple[float, float] = ppcfg.POSE_ROT_Z,
                pose_area_jitter: tuple[float, float] = ppcfg.POSE_AREA_JITTER,
                pose_area_mode: str = ppcfg.POSE_AREA_MODE,
-               pose_blend: float = ppcfg.POSE_BLEND
+               pose_blend: float = ppcfg.POSE_BLEND,
+               area_balance: bool = ppcfg.AREA_BALANCE,
+               area_bins: int = ppcfg.AREA_BINS,
+               motion_prob: float = ppcfg.MOTION_PROB,
+               motion_blur: tuple[float, float] = ppcfg.MOTION_BLUR_RANGE,
+               motion_angle: tuple[float, float] = ppcfg.MOTION_ANGLE_RANGE,
+               motion_noise: tuple[float, float] = ppcfg.MOTION_NOISE_RANGE,
+               motion_dilate: int = ppcfg.MOTION_MASK_DILATE,
+               motion_feather: float = ppcfg.MOTION_MASK_FEATHER
                ) -> None:
     self.config = {
         "distortion": distortion,
@@ -251,6 +260,36 @@ class Preprocess:
     # （数字面积 = 板位面积 × (1-2*横留边) × (1-2*纵留边)），
     # 这样换留边不会把板撑大、不会把数字个数稀释掉。
     self.area_scale = 1.0
+    # 面积均衡：按「数字四边形面积」分桶轮转采样，生成结果的长跑直方图接近均匀。
+    # 留边是每张图随机抽的，所以实际控制的数字面积区间 = AREA_RANGE × 留边的
+    # 中值系数（见 `_make_area_sampler`）。
+    self.area_balance = bool(area_balance)
+    self.area_bins = max(1, int(area_bins))
+    self.digit_area_range: tuple[float, float] | None = None
+    self._area_sampler = self._make_area_sampler()
+    # 运动拍摄退化：只作用于数字板区域（环境背景不动）
+    self.motion_prob = float(np.clip(motion_prob, 0.0, 1.0))
+    self.motion_blur = tuple(sorted(float(v) for v in motion_blur))
+    self.motion_angle = tuple(sorted(float(v) for v in motion_angle))
+    self.motion_noise = tuple(sorted(float(v) for v in motion_noise))
+    self.motion_dilate = max(0, int(motion_dilate))
+    self.motion_feather = max(0.0, float(motion_feather))
+
+  def _make_area_sampler(self) -> AreaSampler | None:
+    """构造数字面积的分层采样器；无法分层（比例区间 / 退化区间）时返回 None。"""
+    if not self.area_balance:
+      return None
+    lo, hi = sorted(float(v) for v in self.config["area_range"])
+    # <1 的写法是「占平坦区域面积的比例」，大小取决于每张图，没法预先分桶
+    if lo < 1.0 or hi <= lo:
+      return None
+    (ux_lo, ux_hi), (vy_lo, vy_hi) = self.margin_range
+    # 留边中值对应的数字/板面面积系数 (1-2*横留边中值)(1-2*纵留边中值)
+    f_nom = (1.0 - (ux_lo + ux_hi)) * (1.0 - (vy_lo + vy_hi))
+    if f_nom <= 0.0:
+      return None
+    self.digit_area_range = (lo * f_nom, hi * f_nom)
+    return AreaSampler(*self.digit_area_range, bins=self.area_bins)
 
   def _pick_margin(self) -> tuple[float, float]:
     """每张图抽一档数字留边（同一张图内所有数字共用）。
@@ -431,6 +470,17 @@ class Preprocess:
           blend=self.pose_blend,
           bounds=(w_img, h_img))) for seg in segments]
 
+    # 面积均衡：每块板按「分层采样的目标数字面积」等比缩放。
+    # 放在姿态重采样之后做——`POSE_AREA_MODE="natural"` 会按倾角压缩面积，
+    # 若在这里之前补偿，最终标签面积仍会随角度漂移；这里以最终数字四边形
+    # 实测面积为基准缩放到目标值，`AREA_RANGE` 才真正落得下去。
+    if self._area_sampler is not None and segments:
+      h_img, w_img = gray.shape[:2]
+      targets = self._area_sampler.sample_many(len(segments))
+      segments = [QuadSegment(fit_digit_area(seg.quad, margin, tgt,
+                                             bounds=(w_img, h_img)))
+                  for seg, tgt in zip(segments, targets)]
+
     # 数字也从贴图池里随机取（类别由 digit_ids 给出）
     boxed_text_count = len(segments)
     font_idx = random_choose(list(range(len(_font_imgs))), boxed_text_count)
@@ -459,6 +509,16 @@ class Preprocess:
         min_visible=self.min_visible_contrast,
         board_shadow=self.board_shadow,
         size_ratio=self.defocus_size_ratio)
+
+    # 运动拍摄退化：只对数字板（含软边/投影）做拖影 + 噪声，背景保持清晰
+    if infos and random.random() < self.motion_prob:
+      blur_len = random.uniform(*self.motion_blur)
+      angle = random.uniform(*self.motion_angle)
+      noise_sigma = random.uniform(*self.motion_noise)
+      fused = motion_degrade(
+          fused, [info["quad"] for info in infos],
+          blur_len=blur_len, angle=angle, noise_sigma=noise_sigma,
+          dilate=self.motion_dilate, feather=self.motion_feather)
 
     h, w = fused.shape[:2]
     labels = []

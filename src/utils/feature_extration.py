@@ -1231,9 +1231,116 @@ def fuse_scene(img_env: NDArray[np.uint8],
   return out, infos
 
 
+# ---------------------------------------------------------------- 运动退化
+
+def motion_kernel(length: float, angle: float) -> NDArray[np.float32]:
+  """沿 `angle` 方向的运动模糊核（归一化，元素和为 1）。
+
+  核尺寸取不小于 `length` 的奇数；沿角度采样直线上的点并累加，得到一条
+  「相机在曝光期间平移/旋转」留下的拖影。
+
+  Args:
+      length: 拖影长度（像素），<=1 时退化成几乎不模糊的 3×3 核。
+      angle: 拖影方向（度，0 = 水平向右）。
+
+  Returns:
+      归一化后的二维核（float32）。
+  """
+  length = float(max(length, 1.0))
+  n = int(np.ceil(length))
+  if n % 2 == 0:
+    n += 1
+  kernel = np.zeros((n, n), np.float32)
+  c = n // 2
+  theta = np.deg2rad(float(angle))
+  dx, dy = math.cos(theta), math.sin(theta)
+  steps = max(2, int(np.ceil(length * 2)))
+  t = np.linspace(-(length - 1.0) / 2.0, (length - 1.0) / 2.0, steps)
+  xs = np.clip(np.round(c + t * dx).astype(int), 0, n - 1)
+  ys = np.clip(np.round(c + t * dy).astype(int), 0, n - 1)
+  kernel[ys, xs] += 1.0
+  total = float(kernel.sum())
+  return kernel / total if total > 0 else np.ones((1, 1), np.float32)
+
+
+def quads_mask(shape: tuple[int, ...],
+               quads: Sequence[NDArray[np.floating]],
+               dilate: int = 3, feather: float = 2.0) -> NDArray[np.uint8]:
+  """把一组四边形画成掩膜（含轻微外扩与羽化），用于限定退化区域。
+
+  Args:
+      shape: 目标图像形状（`img.shape`）。
+      quads: 四边形序列，每个 `(4, 2)`。
+      dilate: 外扩像素（把板边 / 软投影一起包进来）。
+      feather: 羽化高斯 sigma（像素），0 表示不羽化。
+
+  Returns:
+      `(H, W)` 的 uint8 掩膜（255 = 处理区域）。
+  """
+  h, w = int(shape[0]), int(shape[1])
+  mask = np.zeros((h, w), np.uint8)
+  for q in quads:
+    pts = np.round(np.asarray(q, dtype=np.float64)).astype(np.int32)
+    cv2.fillPoly(mask, [pts], 255)
+  if dilate > 0:
+    k = np.ones((int(dilate) * 2 + 1,) * 2, np.uint8)
+    mask = cv2.dilate(mask, k, iterations=1)
+  if feather > 0:
+    mask = cv2.GaussianBlur(mask, (0, 0), float(feather))
+  return mask
+
+
+def motion_degrade(img_env: NDArray[np.uint8],
+                   quads: Sequence[NDArray[np.floating]],
+                   blur_len: float = 0.0, angle: float = 0.0,
+                   noise_sigma: float = 0.0,
+                   dilate: int = 3, feather: float = 2.0,
+                   rng: np.random.Generator | None = None
+                   ) -> NDArray[np.uint8]:
+  """**只对数字板区域**做运动模糊 + 噪声，模拟相机移动时的拍摄效果。
+
+  环境背景保持清晰不动（需求是「只处理数字和数字板」）：用 `quads` 生成掩膜，
+  在羽毛球化边缘内把「运动模糊 + 传感器噪声」的结果混回原图，边界自然过渡。
+
+  同一张样本的所有板共用同一个模糊核（一次相机运动 → 全局一致的拖影方向）。
+
+  Args:
+      img_env: 输入图（灰度或 BGR）。
+      quads: 需要退化的区域（板面四边形列表）。
+      blur_len: 运动模糊长度（像素）；<=1 时不模糊。
+      angle: 拖影方向（度）。
+      noise_sigma: 高斯噪声 sigma（灰度级）；<=0 时不加噪。
+      dilate: 掩膜外扩像素。
+      feather: 掩膜羽化 sigma。
+      rng: 噪声随机数发生器；None 时新建。
+
+  Returns:
+      处理后的图（uint8，形状与输入一致）；无板或无退化参数时原样返回。
+  """
+  if not quads or (blur_len <= 1.0 and noise_sigma <= 0.0):
+    return img_env
+  base = np.asarray(img_env)
+  mask = quads_mask(base.shape, quads, dilate=dilate, feather=feather)
+  alpha = mask.astype(np.float32) / 255.0
+  if base.ndim == 3:
+    alpha = alpha[..., None]
+
+  degraded = base.astype(np.float32)
+  if blur_len > 1.0:
+    kernel = motion_kernel(blur_len, angle)
+    degraded = cv2.filter2D(degraded, -1, kernel,
+                            borderType=cv2.BORDER_REPLICATE)
+  if noise_sigma > 0.0:
+    gen = np.random.default_rng() if rng is None else rng
+    degraded = degraded + gen.normal(0.0, float(noise_sigma), degraded.shape)
+
+  out = base.astype(np.float32) * (1.0 - alpha) + degraded * alpha
+  return np.clip(out, 0, 255).astype(np.uint8)
+
+
 if __name__ == "__main__":
 
-  img_path = RAW_DIR / "env/0036.jpg"
+  img_path = PathConfig.RAW_DIR / "env/0036.jpg"
   img = read_image(img_path)
   assert img is not None, f"无法读取图片: {img_path}"
 

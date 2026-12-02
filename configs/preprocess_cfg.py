@@ -76,9 +76,15 @@ class PreprocessConfig:
   NORMALIZE: tuple[float, float] = (0.0, 0.0)
   # 板位（板面）四边形面积（像素²）：<1 时按占平坦区域面积的比例解释；
   # 数字面积 = 板位面积 × (1 - 2*留边_横) × (1 - 2*留边_纵)，换留边不会改变板位大小
-  AREA_RANGE: tuple[int, int] = (8000, 16000)
+  AREA_RANGE: tuple[int, int] = (12000, 20000)
+  # 数字四边形面积的「均衡分布」开关：开启后按 AREA_RANGE 派生的数字面积区间
+  # （≈ AREA_RANGE × 留边中值系数）分桶轮转采样，再逐块把板位缩放到命中目标，
+  # 于是整批样本的 label `quad` 面积直方图接近均匀，不再随机扎堆在某几档。
+  AREA_BALANCE: bool = True
+  # 分桶数量：越大直方图越平（建议 8~16）；样本很少时可适当调小
+  AREA_BINS: int = 12
   # 笔画粗细 / 画布尺寸的候选，用来增加字形多样性
-  THICKNESS_CHOICES: tuple[int, ...] = (0, 0, 1, 1, 2, 3, 3, 4, 4)
+  THICKNESS_CHOICES: tuple[int, ...] = (0, 1, 1, 2, 3, 3, 4, 4, 5)
   CANVAS_CHOICES: tuple[int, ...] = (48, 64, 64, 80)
   # 每个数字渲染几个字形变体（不同字体 / 字重 / 画布）
   FONT_VARIANTS: int = 5
@@ -125,3 +131,19 @@ class PreprocessConfig:
   PLANE_TOL: float = 0.12
   # 基准平面的深度；None 表示按深度最集中的一簇自动挑选
   BASE_DEPTH: float | None = None
+
+  # --------MOTION（运动拍摄退化：只作用于数字与数字板）---------
+  # 一张样本整体做一次「相机运动」退化：同一张图里所有板共用同一个拖影方向，
+  # 环境背景保持清晰（用板面掩膜羽化混回，边界自然过渡）。
+  # 应用概率：1 = 每张都做（模糊长度可为 0，只剩噪声）；调小可保留一部分清晰样本
+  MOTION_PROB: float = .5
+  # 运动模糊拖影长度（像素）；<=1 视为不模糊。数字面积短边约 30~50px，
+  # 建议上限不超过 ~8px，太大数字会糊到不可辨认
+  MOTION_BLUR_RANGE: tuple[float, float] = (0.0, 8.0)
+  # 拖影方向（度，0 = 水平向右）
+  MOTION_ANGLE_RANGE: tuple[float, float] = (0.0, 180.0)
+  # 传感器噪声 sigma（灰度级）；0 = 不加噪
+  MOTION_NOISE_RANGE: tuple[float, float] = (0.0, 10.0)
+  # 掩膜外扩 / 羽化（像素）：把板边软投影一起包进来，并让退化边界不留硬缝
+  MOTION_MASK_DILATE: int = 3
+  MOTION_MASK_FEATHER: float = 2.0
