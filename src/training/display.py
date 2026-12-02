@@ -128,7 +128,7 @@ def make_table(records: Sequence[dict[str, Any]], compact: bool = False,
                       style=_vs(peak, prev_va.get("hm_peak"),
                                 lower_better=False)))
 
-    vloss = va.get("loss")
+    vloss = rec.get("val_metric", va.get("loss"))
     if vloss is None or best_before is None:
       cells.append(Text("-", style="dim"))
     else:
@@ -267,12 +267,16 @@ class TrainDisplay:
       body = "没有验证结果，无法选出 best。"
     else:
       va = best.get("val") or {}
+      mon = best.get("val_metric")
+      mon_txt = "" if mon is None else f"  [bold]监控[/] {mon:.4f}"
       body = (f"[bold green]best epoch[/] {best.get('epoch')}  "
-              f"[bold]val loss[/] {va.get('loss', float('nan')):.4f}  "
+              f"[bold]val loss[/] {va.get('loss', float('nan')):.4f}"
+              f"{mon_txt}  "
               f"hm {va.get('heatmap', float('nan')):.4f}  "
               f"off {va.get('offset', float('nan')):.4f}  "
               f"cls {va.get('cls', float('nan')):.4f}  "
-              f"peak {best.get('hm_peak', float('nan')):.3f}")
+              f"peak3x3 {best.get('hm_peak', float('nan')):.3f}  "
+              f"peak格 {best.get('hm_peak_gt', float('nan')):.3f}")
     total = sum(float(r.get("epoch_time") or 0.0) for r in self._records)
     body += f"\n共 {len(self._records)} 轮，累计 {total / 60:.1f} min"
     if extra:

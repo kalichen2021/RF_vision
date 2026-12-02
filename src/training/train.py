@@ -7,6 +7,7 @@ from typing import Any, Iterable
 
 import torch
 from torch.utils.data import DataLoader
+import torch.nn.functional as F
 
 from src.utils.file_operation import save_json
 from src.utils.logging_tools import get_logger
@@ -179,10 +180,27 @@ class Trainer:
     return {"weight_mode": "fixed",
             "l_hm": float(w[0]), "l_reg": float(w[1]), "l_cls": float(w[2])}
 
+  @staticmethod
+  def _monitor_metric(total: float, hm: float, reg: float, cls: float) -> float:
+    """按 `TrainingConfig.VAL_MONITOR` 选出用于 best / 早停 / 降 lr 的指标。
+
+    加权总 loss 含 `0.5*Σlogσ²`：权重一变 total 就跟着变，跨轮/跨实验不可比；
+    默认用未加权的 heatmap loss（与 GT 峰值、检测效果最相关）。
+    """
+    mode = str(getattr(TrainingConfig, "VAL_MONITOR", "hm")).lower()
+    if mode == "weighted":
+      return float(total)
+    if mode == "sum":
+      return float(hm + reg + cls)
+    if mode == "hm":
+      return float(hm)
+    raise ValueError(
+        f"VAL_MONITOR 应为 'hm' / 'sum' / 'weighted'，收到 {mode!r}")
+
   @torch.no_grad()
   def _eval_losses(self, model: CenterNetDigit, dataloader: DataLoader
-                   ) -> tuple[float, float, float, float, float]:
-    """在给定 dataloader 上跑一遍 eval 模式，返回四路平均 loss
+                   ) -> tuple[float, float, float, float, float, float]:
+    """在给定 dataloader 上跑一遍 eval 模式，返回验证指标
 
     与训练阶段的区别：`model.eval()` 关掉 head 里的 dropout、backbone 的 BN
     改用 running stats，所以这个数才代表「推理时」的真实水平。
@@ -192,16 +210,22 @@ class Trainer:
         dataloader (DataLoader): 验证 / 测试集
 
     Returns:
-        tuple[float, float, float, float]: (loss, heatmap, offset, classification)
+        tuple: `(加权总loss, heatmap, offset, cls, GT峰值3x3, GT峰值单格)`。
+        `GT峰值3x3` = GT 中心格邻域窗口的最大值（与 decode 的 3x3 maxpool 一致）；
+        `GT峰值单格` = 中心格本身的原始预测值（旧指标，受量化影响大）。
     """
     was_training = model.training
     model.eval()
     device_type = "cuda" if str(self.device).startswith("cuda") else "cpu"
     amp_enabled = bool(self.use_amp and device_type == "cuda")
     agg = [.0, .0, .0, .0]  # loss, heatmap, offset, cls
-    peak_sum, peak_n = 0.0, 0.0     # GT 中心格预测值的「总和」与「个数」
+    # GT 中心附近的峰值：窗口最大值与单格原始值分开累积
+    peak_sum, peak_gt_sum, peak_n = 0.0, 0.0, 0.0
     # 目标格数由模型自报的 feat_stride 决定（4 -> 96x96，8 -> 48x48）
     stride = int(getattr(model, "feat_stride", 8))
+    win = max(1, int(getattr(TrainingConfig, "HM_PEAK_WINDOW", 3)))
+    if win % 2 == 0:
+      win += 1
     for batch in dataloader:
       imgs, quads_list, digits_list = batch_to_torch(batch)
       imgs = imgs.to(self.device, non_blocking=True)
@@ -222,9 +246,12 @@ class Trainer:
       agg[0] += loss.detach()
       for i, p in enumerate(parts, start=1):
         agg[i] += p.detach()
-      # GT 中心格的平均预测值：也留在 GPU 上累加（整批无数字时自然为 0）
+      # GT 中心格：窗口内最大值 + 单格原始值（都留在 GPU 上累加）
       pos = mask.bool()
-      peak_sum += hm_p.squeeze(1)[pos].float().sum()
+      hm2d = hm_p.squeeze(1).float()
+      pooled = F.max_pool2d(hm2d.unsqueeze(1), win, 1, win // 2).squeeze(1)
+      peak_sum += pooled[pos].sum()
+      peak_gt_sum += hm2d[pos].sum()
       peak_n += pos.sum()
 
     if was_training:
@@ -233,8 +260,9 @@ class Trainer:
       self._set_frozen_bn_eval(model)
     n = max(len(dataloader), 1)
     means = [float(v) / n for v in agg]              # 只在这里同步一次
-    hm_peak = float(peak_sum) / float(peak_n) if peak_n else float("nan")
-    return means[0], means[1], means[2], means[3], hm_peak
+    peak = float(peak_sum) / float(peak_n) if peak_n else float("nan")
+    peak_gt = float(peak_gt_sum) / float(peak_n) if peak_n else float("nan")
+    return means[0], means[1], means[2], means[3], peak, peak_gt
 
   def train(self,
             model: CenterNetDigit,
@@ -261,7 +289,8 @@ class Trainer:
         optimizer (torch.optim.Optimizer): 优化器（解冻后需重建）
         scheduler (LRScheduler): 学习率调度器（支持 ReduceLROnPlateau）
         freeze_backbone (bool): True 时先冻结整个 backbone
-        val_dataloader (DataLoader | None): 验证集。**早停 / best 权重 / 降 lr 只看验证 loss**：
+        val_dataloader (DataLoader | None): 验证集。**早停 / best 权重 / 降 lr 只看验证指标**
+            （`TrainingConfig.VAL_MONITOR`，默认未加权 heatmap loss）：
             训练 loss 受 dropout 与 BN batch 统计影响，不代表泛化能力。
             为 None 时本轮训练不做 best 选择 / 早停 / 降 lr（也不再拿训练 loss 凑数）。
     """
@@ -282,6 +311,15 @@ class Trainer:
                  "on" if amp_enabled else "off",
                  f"{n_train:,}", f"{n_total:,}", n_train / max(n_total, 1) * 100)
 
+    # 监控指标：默认未加权 val heatmap（加权总 loss 会被 0.5*Σlogσ² 带偏）
+    monitor_mode = str(getattr(TrainingConfig, "VAL_MONITOR", "hm")).lower()
+    if monitor_mode not in ("hm", "sum", "weighted"):
+      raise ValueError(
+          f"VAL_MONITOR 应为 'hm' / 'sum' / 'weighted'，收到 {monitor_mode!r}")
+    if val_dataloader is None:
+      _logger.warning("未提供验证集：本轮训练不会选择 best / 不会早停 / 不降 lr")
+    metric_name = f"val {monitor_mode}"
+
     # 训练记录（JSON）的元信息
     self._records = []
     self._loss_ema = {}
@@ -298,12 +336,10 @@ class Trainer:
         "total_params": n_total,
         "val_interval": self.val_interval,
         "early_stopping_patience": self.early_stopping_patience,
+        "val_monitor": monitor_mode,
+        "hm_peak_window": int(getattr(TrainingConfig, "HM_PEAK_WINDOW", 3)),
     }
 
-    # 监控指标固定为验证集 loss：没有验证集就不早停（绝不用训练 loss 代替）
-    if val_dataloader is None:
-      _logger.warning("未提供验证集：本轮训练不会选择 best / 不会早停 / 不降 lr")
-    metric_name = "val loss"
     best_metric = float("inf")
     # 目标格数由模型自报的 feat_stride 决定（与 head 的输出尺寸一致）
     stride = int(getattr(model, "feat_stride", 8))
@@ -316,6 +352,7 @@ class Trainer:
     stage = str(self.extra_meta.get("stage") or "train")
     header = (f"[{stage}] device={self.device} | epochs={self.epochs} | "
               f"lr={lr:g} | amp={'on' if amp_enabled else 'off'} | "
+              f"监控={monitor_mode} | "
               f"params {n_train:,}/{n_total:,} "
               f"({n_train / max(n_total, 1) * 100:.1f}%)")
     display = TrainDisplay(header=header, total_epochs=self.epochs,
@@ -375,13 +412,19 @@ class Trainer:
       # 早停 / best 权重 / 降 lr **只**看验证 loss（没有验证集就全部跳过）
       do_val = val_dataloader is not None and (
           (epoch + 1) % self.val_interval == 0 or epoch == self.epochs - 1)
-      val_loss = val_hm = val_reg = val_cls = val_peak = None
+      val_loss = val_hm = val_reg = val_cls = val_peak = val_peak_gt = None
+      val_metric: float | None = None
       if do_val:
-        val_loss, val_hm, val_reg, val_cls, val_peak = self._eval_losses(
-            model, val_dataloader)
-        metric: float | None = val_loss
+        (val_loss, val_hm, val_reg, val_cls,
+         val_peak, val_peak_gt) = self._eval_losses(model, val_dataloader)
+        val_metric = self._monitor_metric(val_loss, val_hm, val_reg, val_cls)
+        metric: float | None = val_metric
         val_note = (f" | Val Loss: {val_loss:.4f}, Heatmap: {val_hm:.4f}, "
-                    f"Offset: {val_reg:.4f}, Classification: {val_cls:.4f}, GT峰值: {val_peak:.3f}")
+                    f"Offset: {val_reg:.4f}, Classification: {val_cls:.4f}, "
+                    f"GT峰值[{int(getattr(TrainingConfig, 'HM_PEAK_WINDOW', 3))}x"
+                    f"{int(getattr(TrainingConfig, 'HM_PEAK_WINDOW', 3))}]: "
+                    f"{val_peak:.3f}, GT峰值[格]: {val_peak_gt:.3f}, "
+                    f"监控({monitor_mode}): {val_metric:.4f}")
       else:
         metric = None
         val_note = ""
@@ -426,6 +469,7 @@ class Trainer:
           "val": None if val_loss is None else {
               "loss": round(val_loss, 6), "heatmap": round(val_hm, 6),
               "offset": round(val_reg, 6), "cls": round(val_cls, 6)},
+          "val_metric": None if val_metric is None else round(val_metric, 6),
           "lr": lr_now,
           "epoch_time": round(epoch_time, 3),
           "data_wait": round(data_wait, 3),
@@ -433,6 +477,7 @@ class Trainer:
           "is_best": is_best,
           "bad_epochs": bad_epochs,
           "hm_peak": None if val_peak is None else round(val_peak, 6),
+          "hm_peak_gt": None if val_peak_gt is None else round(val_peak_gt, 6),
           "loss_ema": {k: round(v, 6) for k, v in self._loss_ema.items()},
           "loss_weights": [round(float(v), 4) for v in w_now],
           "loss_log_var": [round(float(v), 4) for v in log_var_now],
@@ -493,8 +538,8 @@ class Trainer:
     这样以后拿到一个 ckpt，旁边就能看到它当时是怎么训、数据是怎么造的。
 
     Args:
-        best_metric: 保存的这一轮对应的监控指标（验证 loss）。
-        metric_name: 监控指标名（固定为 "val loss"）。
+        best_metric: 保存的这一轮对应的监控指标（由 `VAL_MONITOR` 决定）。
+        metric_name: 监控指标名（如 `val hm` / `val sum` / `val weighted`）。
         epochs_run: 实际跑了几轮（None 表示取计划轮数）。
 
     Returns:
@@ -528,7 +573,14 @@ class Trainer:
     """
     model = self._load_model(model, ckpt_path)
     model.to(self.device)
-    loss_avg, hm_avg, reg_avg, cls_avg, hm_peak_avg = self._eval_losses(model, dataloader)
+    (loss_avg, hm_avg, reg_avg, cls_avg,
+     peak_avg, peak_gt_avg) = self._eval_losses(model, dataloader)
+    metric = self._monitor_metric(loss_avg, hm_avg, reg_avg, cls_avg)
     _logger.info("Evaluation Loss: %.4f, Heatmap: %.4f, Offset: %.4f, "
-                 "Classification: %.4f, GT峰值: %.3f", loss_avg, hm_avg, reg_avg, cls_avg, hm_peak_avg)
+                 "Classification: %.4f, GT峰值[3x3]: %.3f, GT峰值[格]: %.3f, "
+                 "监控(%s): %.4f",
+                 loss_avg, hm_avg, reg_avg, cls_avg,
+                 peak_avg, peak_gt_avg,
+                 str(getattr(TrainingConfig, "VAL_MONITOR", "hm")).lower(),
+                 metric)
     return loss_avg

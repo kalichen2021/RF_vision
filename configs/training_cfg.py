@@ -30,7 +30,7 @@ class TrainingConfig:
   # 否则会和训练主进程 / CUDA 抢内存，表现为主机内存暴涨、GPU 反而空转
   NUM_WORKERS: int = 4
   # 每个 worker 预取的 batch 数：越大越能掩盖读图抖动，但内存线性增长
-  PREFETCH_FACTOR: int = 2
+  PREFETCH_FACTOR: int = 4
   # 锁页内存：配合 .to(non_blocking=True) 做异步 H2D 拷贝（仅 CUDA 有意义）
   PIN_MEMORY: bool = True
   # 混合精度训练（RTX 30 系 Tensor Core 收益明显；显存也更省）
@@ -72,6 +72,15 @@ class TrainingConfig:
   VALIDATE_EVERY_EPOCH: bool = True
   # 每隔多少轮跑一次验证（1 = 每轮；>1 时只在验证轮更新 best / 早停 / 降 lr）
   VAL_INTERVAL: int = 1
+
+  # 验证监控指标（best / 早停 / 降 lr 用它）：
+  #   "hm"       = 未加权 heatmap loss（推荐，跨轮可比）
+  #   "sum"      = 三路未加权 loss 之和
+  #   "weighted" = 加权总 loss（含 0.5*Σlogσ²，权重一变 total 就变，不适合比较）
+  VAL_MONITOR: str = "hm"
+  # GT 峰值统计窗口（奇数）：取 GT 中心格周围 window×window 的最大值，
+  # 与推理端 3x3 maxpool NMS 一致；避免中心量化错一格时峰值被压到 ~0.3
+  HM_PEAK_WINDOW: int = 3
 
   # 训练记录（每轮 train / val 指标）写到 dataset/log/train/<uuid>.json
   SAVE_TRAIN_LOG: bool = True

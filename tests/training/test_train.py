@@ -81,6 +81,21 @@ def test_single(tmp_path) -> None:
   assert all(_grad_flags(model.backbone))
 
 
+def test_monitor_metric_modes(monkeypatch) -> None:
+  """best / 早停指标的三种模式：hm / sum / weighted。"""
+  from configs.training_cfg import TrainingConfig
+
+  monkeypatch.setattr(TrainingConfig, "VAL_MONITOR", "hm")
+  assert Trainer._monitor_metric(-2.0, 0.12, 0.05, 0.001) == pytest.approx(0.12)
+  monkeypatch.setattr(TrainingConfig, "VAL_MONITOR", "sum")
+  assert Trainer._monitor_metric(-2.0, 0.12, 0.05, 0.001) == pytest.approx(0.171)
+  monkeypatch.setattr(TrainingConfig, "VAL_MONITOR", "weighted")
+  assert Trainer._monitor_metric(-2.0, 0.12, 0.05, 0.001) == pytest.approx(-2.0)
+  monkeypatch.setattr(TrainingConfig, "VAL_MONITOR", "bad")
+  with pytest.raises(ValueError, match="VAL_MONITOR"):
+    Trainer._monitor_metric(-2.0, 0.12, 0.05, 0.001)
+
+
 def test_save_ckpt_meta(tmp_path) -> None:
   """保存权重时要在旁边写一份同名 JSON（含 extra_meta 与最优指标）"""
   model = CenterNetDigit(num_classes=10)
@@ -99,7 +114,7 @@ def test_save_ckpt_meta(tmp_path) -> None:
   assert meta["training_config"]["BATCH_SIZE"] == 48
   assert meta["epochs_run"] == 1
   # 没给验证集 -> 没有 best，值留 None（不再拿训练 loss 凑数）
-  assert meta["best_metric"]["name"] == "val loss"
+  assert meta["best_metric"]["name"].startswith("val ")
   assert meta["best_metric"]["value"] is None
 
 
@@ -110,8 +125,13 @@ def test_early_stopping_uses_val_loss(tmp_path, monkeypatch) -> None:
   trainer = Trainer(epochs=10, device="cpu", ckpt_path=ckpt,
                     early_stopping_patience=2, val_interval=1)
   vals = iter([1.0, 0.9, 1.1, 1.2])        # 第 2 轮最优，之后不再变好
-  monkeypatch.setattr(trainer, "_eval_losses",
-                      lambda *a, **k: (next(vals), 0.0, 0.0, 0.0, 0.5))
+
+  def fake_eval(*_args, **_kwargs):
+    v = next(vals)
+    # (加权总loss, heatmap, offset, cls, 3x3峰值, 单格峰值)
+    return (v, v, 0.0, 0.0, 0.5, 0.5)
+
+  monkeypatch.setattr(trainer, "_eval_losses", fake_eval)
   opt = torch.optim.Adam(model.parameters(), lr=1e-3)
   sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=1)
 
