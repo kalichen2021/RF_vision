@@ -22,7 +22,7 @@ class TrainingConfig:
   EPOCHS_FINETUNE: int = 25    # 阶段二：解冻 backbone，整体微调
   # 8G 显存跑 384 输入：batch 32 约占 1.2GB，64 约占 2.2GB，完全放得下。
   # batch 越大，每个 step 的 Python / 同步开销摊得越薄，GPU 利用率越高。
-  BATCH_SIZE: int = 64
+  BATCH_SIZE: int = 32
 
   # --------数据管线（GPU 利用率低通常是这里没配好）--------
   # DataLoader 子进程数：0 = 主进程里读图（GPU 会等 CPU，利用率自然低）
@@ -40,7 +40,7 @@ class TrainingConfig:
   CUDNN_BENCHMARK: bool = True
   # 主进程 torch 运算线程数（0 = 用 torch 默认 = CPU 逻辑核数）
   # 经验值：TORCH_NUM_THREADS + NUM_WORKERS ≈ 物理核数
-  TORCH_NUM_THREADS: int = 4
+  TORCH_NUM_THREADS: int = 28
   # 每个 DataLoader worker 内部线程数（读图 / Resize 不需要多线程）
   WORKER_TORCH_THREADS: int = 1
 
@@ -64,8 +64,8 @@ class TrainingConfig:
   # --------训练超参--------
   DROPOUT: float = 0.3              # head 里的 Dropout2d 概率（0 表示不加）
   EARLY_STOPPING_PATIENCE: int = 4  # 连续多少轮监控指标没变好就停
-  LR_HEAD: float = 1e-3             # 阶段一：冻结 backbone，只训 head
-  LR_FINETUNE: float = 1e-4         # 阶段二：解冻 backbone（必须比阶段一小）
+  LR_HEAD: float = 5e-4             # 阶段一：冻结 backbone，只训 head
+  LR_FINETUNE: float = 6e-5         # 阶段二：解冻 backbone（必须比阶段一小）
 
   # 每个 epoch 在验证集上跑一次：best 权重 / 早停 / 调度器全部以 val loss 为准
   # （训练 loss 受 Dropout2d 和 BN batch 统计影响，跟泛化能力不是一回事）
@@ -94,7 +94,7 @@ class TrainingConfig:
   #   4 = 384 输入 -> 96x96 特征图（定位更细，head 算力约 x4）← 默认
   #   8 = 384 输入 -> 48x48 特征图（旧行为）
   # 只影响 build_target 的格子数；解码端是尺寸无关的，不用改。
-  FEAT_STRIDE: int = 8
+  FEAT_STRIDE: int = 4
 
   # 高斯标签半径（**格数**，不是像素）。像素宽度 = HM_RADIUS * FEAT_STRIDE，
   # 维持在 4~8px 就够，目的是给「中心格量化误差」留一点容忍：
@@ -103,4 +103,5 @@ class TrainingConfig:
   # 取太大：软标签那圈值会把笔画本身「摊平」，max 值上不去
   # （stride 4 还用 2 时 GT 峰值只有 0.72~0.78，heatmap loss 也翻倍）；
   # 取太小：量化误差完全压在 reg 头上，中心定位会抖。
+  # strike 4 & 96和640分辨率 -> radius 2
   HM_RADIUS: int = 2
