@@ -45,3 +45,14 @@ class RealtimeConfig:
   # resize 插值："linear"（与训练 DigitDataset 一致）/ "area"（缩小更好）/
   # "cubic"（更锐利，计算更慢）
   RESIZE_INTERP: str = "area"
+
+  # --------屏幕录制（把预览画面（含检测框 / HUD）写成 mp4）---------
+  # True 时启动即开始录；运行时按 `v` 可以随时开关。
+  RECORD_ENABLE: bool = False
+  # 写进 mp4 的帧率（不等于实际处理帧率；相机 30 FPS、推理 12 FPS 时
+  # 仍然建议填处理帧率，回放才接近真实速度）
+  RECORD_FPS: float = 20.0
+  # 编码器 fourcc，`mp4v` 兼容性最好；系统装了好编码器可换 `avc1` / `XVID`
+  RECORD_FOURCC: str = "mp4v"
+  # 默认保存目录（相对 dataset/log），自动录像落到这里
+  RECORD_SUBDIR: str = "camera"

@@ -71,13 +71,13 @@ class TrainingConfig:
   # 改这一处就整体切换；不要在各模块里写死 384 或 640。
   # 384 推荐（算力与内存友好）；试 640 时把这里改成 (640, 640)，
   # 并把 BATCH_SIZE / NUM_WORKERS 按注释推荐值调低即可。
-  IMG_SIZE: tuple[int, int] = (384, 384)
+  IMG_SIZE: tuple[int, int] = (640, 640)
 
   # 特征图下采样倍数（head 工作在 stride 上）：
   #   4 = 384 输入 -> 96x96 特征图（定位更细，head 算力约 x4）← 默认
   #   8 = 384 输入 -> 48x48 特征图（旧行为）
   # 只影响 build_target 的格子数；解码端是尺寸无关的，不用改。
-  FEAT_STRIDE: int = 4
+  FEAT_STRIDE: int = 8
 
   # 高斯标签半径（**格数**，不是像素）。像素宽度 = HM_RADIUS * FEAT_STRIDE，
   # 维持在 4~8px 就够，目的是给「中心格量化误差」留一点容忍：
@@ -86,4 +86,4 @@ class TrainingConfig:
   # 取太大：软标签那圈值会把笔画本身「摊平」，max 值上不去
   # （stride 4 还用 2 时 GT 峰值只有 0.72~0.78，heatmap loss 也翻倍）；
   # 取太小：量化误差完全压在 reg 头上，中心定位会抖。
-  HM_RADIUS: int = 1
+  HM_RADIUS: int = 2

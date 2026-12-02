@@ -14,6 +14,10 @@
     with CameraDetector(inf, index=0, thr=0.3) as cam:
         cam.run()        # 按 q / ESC 退出，按 s 存当前帧，按 r / e 旋转画面
 
+**屏幕录制**：已开启录制时，每帧预览画面（含检测框 / HUD）会同时写进 mp4。
+命令行 `--record [文件]` 启动即录，运行时按 `v` 随时开关；
+若中途改了旋转角度 / 预览尺寸，会自动切成下一个分段文件（`xxx_2.mp4`）。
+
 命令行入口见 `src/cli/realtime_infer.py`。
 """
 
@@ -71,6 +75,12 @@ class CameraDetector:
       show_heatmap (bool | None): 是否额外开一个窗口显示中心热度图
           （固定色标 0~`HEATMAP_VMAX`，带 max / mean / 超阈值格子数）；
           None 时取 `configs.realtime_cfg.SHOW_HEATMAP`，运行时按 `h` 切换
+      record (bool | None): 是否启动即开始录像（把预览画面写成 mp4）；
+          None 时取 `configs.realtime_cfg.RECORD_ENABLE`，运行时按 `v` 开关
+      record_path (Path | str | None): 录像文件路径；None 时自动落到
+          `dataset/log/camera/record_<时间戳>.mp4`
+      record_fps (float | None): 写进 mp4 的帧率，None 时取 `RECORD_FPS`
+      record_fourcc (str | None): 编码 fourcc，None 时取 `RECORD_FOURCC`
       capture: 自定义 VideoCapture（测试注入用），None 时按 `index` 打开
   """
 
@@ -86,6 +96,10 @@ class CameraDetector:
                crop_square: bool | None = None,
                view: str | None = None,
                show_heatmap: bool | None = None,
+               record: bool | None = None,
+               record_path: Path | str | None = None,
+               record_fps: float | None = None,
+               record_fourcc: str | None = None,
                capture: Any = None) -> None:
     self.inferrer = inferrer
     # 送进网络的尺寸：None 时读配置（与训练 / 推理共用同一个值）
@@ -114,6 +128,19 @@ class CameraDetector:
     self.heatmap_window = rtcfg.HEATMAP_WINDOW_NAME
     self.show_heatmap = bool(
         rtcfg.SHOW_HEATMAP if show_heatmap is None else show_heatmap)
+
+    # 屏幕录制（把预览画面写成 mp4）
+    self.record_fps = float(
+        rtcfg.RECORD_FPS if record_fps is None else record_fps)
+    self.record_fourcc = str(
+        rtcfg.RECORD_FOURCC if record_fourcc is None else record_fourcc)
+    self.record_enable = bool(
+        rtcfg.RECORD_ENABLE if record is None else record)
+    self.record_path = Path(record_path) if record_path else None
+    self.recorder: cv2.VideoWriter | None = None   # 当前正在写的文件
+    self.record_seg = 1                            # 分段序号（尺寸变化时 +1）
+    self.record_frames = 0                         # 本次录像已写入帧数
+    self._record_size: tuple[int, int] | None = None   # (w, h)
 
     self.cap = capture if capture is not None else self._open(index, width, height)
     self.frames = 0                 # 已处理帧数
@@ -145,6 +172,7 @@ class CameraDetector:
 
   def close(self) -> None:
     """释放摄像头并关闭窗口（可重复调用）"""
+    self.stop_record()          # 先收尾录像文件，避免 mp4 没写索引
     if self.cap is not None:
       self.cap.release()
       self.cap = None
@@ -384,7 +412,8 @@ class CameraDetector:
     退出条件：按 `q` / `ESC`、摄像头断流、或达到 `max_frames`。
 
     快捷键：`s` 快照、`r` 顺时针转 90°、`e` 逆时针转 90°、
-    `h` 开 / 关热力图预览窗口（旋转同时作用于显示画面和送进模型的图像）。
+    `v` 开 / 关屏幕录制、`h` 开 / 关热力图预览窗口
+    （旋转同时作用于显示画面和送进模型的图像）。
 
     Args:
         max_frames (int | None): 处理多少帧后退出，None 表示一直跑
@@ -396,60 +425,163 @@ class CameraDetector:
       # WINDOW_AUTOSIZE：窗口不可缩放，画面按采集到的原始分辨率 1:1 显示
       cv2.namedWindow(self.window_name, cv2.WINDOW_AUTOSIZE)
 
-    while True:
-      ok, frame = self.cap.read()
-      if not ok or frame is None:
-        _logger.warning("摄像头读帧失败，退出")
-        break
+    if self.record_enable:
+      self.start_record()
 
-      self._update_fps()
-      # 先旋转再裁切：显示画面与模型输入是同一张正方形图，
-      # 检测框坐标不用来回换算（见 render/crop_for_model）
-      frame = self.rotate_frame(frame)
-      model_img, box = self.crop_for_model(frame)
-      tensor = self.frame2tensor(model_img)
-      result, hm = self.infer(tensor)
-      self.last_heatmap = hm
-      vis = self.render(frame, model_img, tensor, box, result)
-      self.last_frame = vis
-      self.frames += 1
-
-      if self.show:
-        cv2.putText(vis, f"{self._fps:5.1f} FPS   n={len(result[0])}"
-                    f"   rot={self.rotate}   {vis.shape[1]}x{vis.shape[0]}",
-                    (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
-                    (0, 255, 255), 2, cv2.LINE_AA)
-        cv2.putText(vis, "r/e: rotate  s: save  h: heatmap  q: quit", (10, 60),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 1,
-                    cv2.LINE_AA)
-        cv2.imshow(self.window_name, vis)
-        if self.show_heatmap and hm is not None:
-          cv2.imshow(self.heatmap_window,
-                     self.heatmap_image(hm, (vis.shape[1], vis.shape[0]),
-                                        result))
-        key = cv2.waitKey(1) & 0xFF
-        if key in (27, ord("q")):
+    try:
+      while True:
+        ok, frame = self.cap.read()
+        if not ok or frame is None:
+          _logger.warning("摄像头读帧失败，退出")
           break
-        if key == ord("s"):
-          self.snapshot()
-        elif key == ord("r"):
-          self.set_rotate((self.rotate + 90) % 360)
-        elif key == ord("e"):
-          self.set_rotate((self.rotate - 90) % 360)
-        elif key == ord("h"):
-          self.show_heatmap = not self.show_heatmap
-          if not self.show_heatmap:
-            try:                     # 窗口可能从未创建过，忽略即可
-              cv2.destroyWindow(self.heatmap_window)
-            except cv2.error:
-              pass
-          _logger.info("热力图预览: %s", "开" if self.show_heatmap else "关")
 
-      if max_frames is not None and self.frames >= int(max_frames):
-        break
-      self._limit_fps()
+        self._update_fps()
+        # 先旋转再裁切：显示画面与模型输入是同一张正方形图，
+        # 检测框坐标不用来回换算（见 render/crop_for_model）
+        frame = self.rotate_frame(frame)
+        model_img, box = self.crop_for_model(frame)
+        tensor = self.frame2tensor(model_img)
+        result, hm = self.infer(tensor)
+        self.last_heatmap = hm
+        vis = self.render(frame, model_img, tensor, box, result)
+        self.last_frame = vis
+        self.frames += 1
+
+        # HUD 在显示和录制时都要画：录下来的视频里也能看到帧率 / 快捷键提示
+        if self.show or self.recording:
+          self._draw_hud(vis, len(result[0]))
+        self._write_record(vis)
+
+        if self.show:
+          cv2.imshow(self.window_name, vis)
+          if self.show_heatmap and hm is not None:
+            cv2.imshow(self.heatmap_window,
+                       self.heatmap_image(hm, (vis.shape[1], vis.shape[0]),
+                                          result))
+          key = cv2.waitKey(1) & 0xFF
+          if key in (27, ord("q")):
+            break
+          if key == ord("s"):
+            self.snapshot()
+          elif key == ord("r"):
+            self.set_rotate((self.rotate + 90) % 360)
+          elif key == ord("e"):
+            self.set_rotate((self.rotate - 90) % 360)
+          elif key == ord("v"):
+            self.toggle_record()
+          elif key == ord("h"):
+            self.show_heatmap = not self.show_heatmap
+            if not self.show_heatmap:
+              try:                     # 窗口可能从未创建过，忽略即可
+                cv2.destroyWindow(self.heatmap_window)
+              except cv2.error:
+                pass
+            _logger.info("热力图预览: %s", "开" if self.show_heatmap else "关")
+
+        if max_frames is not None and self.frames >= int(max_frames):
+          break
+        self._limit_fps()
+    finally:
+      self.stop_record()
 
     return self.frames
+
+  def _draw_hud(self, vis: np.ndarray, n_det: int) -> None:
+    """在画面上叠加帧率 / 状态 / 快捷键提示（原地修改）"""
+    cv2.putText(vis, f"{self._fps:5.1f} FPS   n={n_det}"
+                f"   rot={self.rotate}   {vis.shape[1]}x{vis.shape[0]}",
+                (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
+                (0, 255, 255), 2, cv2.LINE_AA)
+    cv2.putText(vis, "r/e: rotate  s: save  v: rec  h: heatmap  q: quit",
+                (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
+                (0, 255, 255), 1, cv2.LINE_AA)
+    if self.recording:
+      # 左上角红点 + REC，提示正在录
+      cv2.circle(vis, (vis.shape[1] - 22, 26), 8, (0, 0, 255), -1)
+      cv2.putText(vis, "REC", (vis.shape[1] - 70, 32),
+                  cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2, cv2.LINE_AA)
+
+  # ---------------- 屏幕录制 ----------------
+  @property
+  def recording(self) -> bool:
+    """当前是否正在录像"""
+    return self.recorder is not None
+
+  def _default_record_path(self) -> Path:
+    """默认录像路径：dataset/log/camera/record_<时间戳>.mp4（分段时加 _2/_3）"""
+    from configs.path import PathConfig          # 延迟导入，避免循环依赖
+    base = PathConfig.LOG_DIR / rtcfg.RECORD_SUBDIR
+    base.mkdir(parents=True, exist_ok=True)
+    name = f"record_{time.strftime('%Y%m%d_%H%M%S')}"
+    if self.record_seg > 1:
+      name += f"_{self.record_seg}"
+    return base / f"{name}.mp4"
+
+  def start_record(self, path: Path | str | None = None) -> Path | None:
+    """开始录像（已在录则先停掉）；返回将要写入的文件路径"""
+    if self.recording:
+      self.stop_record()
+    if path is not None:
+      self.record_path = Path(path)
+    if self.record_path is None:
+      self.record_path = self._default_record_path()
+    self.record_path.parent.mkdir(parents=True, exist_ok=True)
+    self._record_size = None          # 首帧到了再按实际尺寸建 writer
+    self.record_frames = 0
+    self.recorder = cv2.VideoWriter()  # 占位，真正 open 在 _write_record
+    _logger.info("开始录像 → %s（%.1f FPS, %s）",
+                 self.record_path, self.record_fps, self.record_fourcc)
+    return self.record_path
+
+  def stop_record(self) -> Path | None:
+    """停止录像并释放文件，返回刚写完的路径"""
+    if not self.recording:
+      return None
+    assert self.recorder is not None
+    self.recorder.release()
+    self.recorder = None
+    self._record_size = None
+    path = self.record_path
+    if self.record_frames:
+      _logger.info("录像结束：%s（%d 帧）", path, self.record_frames)
+    else:
+      _logger.info("录像结束：%s（0 帧，可能文件为空）", path)
+    # 下次 toggle 起来换新文件，不要覆盖刚录的
+    self.record_path = None
+    self.record_seg += 1
+    return path
+
+  def toggle_record(self) -> bool:
+    """按 `v` 的开关：在录就停，不在录就开始；返回切换后是否在录"""
+    if self.recording:
+      self.stop_record()
+    else:
+      self.start_record()
+    return self.recording
+
+  def _write_record(self, vis: np.ndarray) -> None:
+    """把一帧写进录像文件（尺寸变化时自动切到下一个分段）"""
+    if not self.recording or self.recorder is None:
+      return
+    h, w = vis.shape[:2]
+    size = (int(w), int(h))
+    if self._record_size != size:
+      if self._record_size is not None:
+        # 旋转 / 换预览模式导致尺寸变了：关掉旧文件，开一个分段新文件
+        self.stop_record()
+        self.start_record()
+        assert self.recorder is not None
+      fourcc = cv2.VideoWriter_fourcc(*self.record_fourcc)
+      if not self.recorder.open(str(self.record_path), fourcc,
+                                self.record_fps, size):
+        _logger.error("无法创建录像文件：%s", self.record_path)
+        self.recorder.release()
+        self.recorder = None
+        self.record_path = None
+        return
+      self._record_size = size
+    self.recorder.write(vis)
+    self.record_frames += 1
 
   def snapshot(self, img: np.ndarray | None = None) -> Path | None:
     """把当前画面存盘（默认存最近一帧）"""

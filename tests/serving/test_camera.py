@@ -7,7 +7,11 @@ from typing import Any
 import numpy as np
 import pytest
 
+from configs.training_cfg import TrainingConfig
 from src.serving.camera import CameraDetector
+
+# 模型输入尺寸以配置为唯一真源（改 IMG_SIZE 时这里不用跟着改）
+_SIZE: tuple[int, int] = tuple(TrainingConfig.IMG_SIZE)
 
 
 class _FakeCapture:
@@ -83,7 +87,7 @@ def test_render_crop_view_is_square_and_matches_model_input() -> None:
   result = cam.inferrer.predict(tensor)[0]
   vis = cam.render(frame, model_img, tensor, box, result)
   assert vis.shape[:2] == (480, 480)              # 预览是正方形，与比例一致
-  assert tensor.shape == (1, 3, 384, 384)
+  assert tensor.shape == (1, 3, *_SIZE)
 
 
 def test_render_full_view_maps_boxes_back_to_frame() -> None:
@@ -147,7 +151,7 @@ def test_heatmap_disabled_keeps_old_path() -> None:
   """默认关闭：走 predict，不返回热力图（不增加任何开销）"""
   cam = _detector("crop")
   import torch
-  result, hm = cam.infer(torch.zeros(1, 3, 384, 384))
+  result, hm = cam.infer(torch.zeros(1, 3, *_SIZE))
   assert hm is None
   assert result[0].shape[-1] == 2
 
@@ -156,7 +160,7 @@ def test_heatmap_enabled_returns_raw_map() -> None:
   """开启后：一次前向同时拿到解码结果与 `(h, w)` 热力图"""
   cam = _heat_detector(show_heatmap=True)
   import torch
-  result, hm = cam.infer(torch.zeros(1, 3, 384, 384))
+  result, hm = cam.infer(torch.zeros(1, 3, *_SIZE))
   assert hm is not None and hm.shape == (48, 48)
   assert cam.inferrer.infer_calls == 1
   assert result[0].shape[0] == 1
@@ -166,7 +170,7 @@ def test_heatmap_image_shape_and_markers() -> None:
   """热力图预览图尺寸与主画面一致，且会标出检出的中心点"""
   cam = _heat_detector(show_heatmap=True)
   import torch
-  result, hm = cam.infer(torch.zeros(1, 3, 384, 384))
+  result, hm = cam.infer(torch.zeros(1, 3, *_SIZE))
   img = cam.heatmap_image(hm, (640, 480), result)
   assert img.shape == (480, 640, 3) and img.dtype == np.uint8
   # 中心点 (0.5, 0.5) 附近应该有白色十字

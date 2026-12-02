@@ -68,7 +68,7 @@ class PreprocessConfig:
   # --------生成速度---------
   # 并行线程数（1 = 单线程）。融合 / 切分是 CPU 密集，线程数 ≈ 物理核数即可；
   # 内存很紧时降到 2~4（每个在途任务会持有一张 720×720 的缓冲区）
-  GEN_WORKERS: int = 8
+  GEN_WORKERS: int = 20
   # 字形池倍数：一次性预渲染 SAMPLE_COUNT_RATE * FONT_VARIANTS * 该值 个字，
   # 不再每个样本都用 PIL 重新渲染（原先这是最大的单笔开销）
   GLYPH_POOL_FACTOR: int = 4

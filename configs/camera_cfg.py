@@ -19,7 +19,7 @@ class CameraConfig:
   ROTATE: int = 0
 
   # ---- 检测 ----
-  THR: float = 0.3           # 中心热度阈值，越高越保守（漏检多、误检少）
+  THR: float = 0.6           # 中心热度阈值，越高越保守（漏检多、误检少）
   TOPK: int = 30             # 每帧最多保留多少个中心
   MAX_FPS: float = 30.0      # 限制处理帧率；None 表示不限
 

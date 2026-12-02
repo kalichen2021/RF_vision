@@ -93,13 +93,20 @@ def test_run_summary_picks_best_across_stages() -> None:
   r = run_summary([_fake_history(), better])
   assert r["epochs"] == 4
   assert r["best_val"] == pytest.approx(0.10)
-  assert r["best_epoch"] == 2
+  # 跨阶段连续编号：head 跑了 2 轮，最优在 finetune 的第 2 轮 → 全局第 4 轮
+  assert r["best_epoch"] == 4
+  assert r["epochs_planned"] == 4
 
 
-def test_plot_comparison_returns_figure_with_8_panels() -> None:
+def test_plot_comparison_returns_figure_with_10_panels() -> None:
   fig = plot_comparison([[_fake_history()], [_fake_history()]],
                         ["runA", "runB"])
-  assert len(fig.axes) == 8
+  # 8 张曲线图（loss 训练/验证 + heatmap + offset + cls + 包络 + lr + gpu）
+  # + 条形图 + 摘要
+  assert len(fig.axes) == 10
+  titles = [ax.get_title() for ax in fig.axes]
+  assert any("Offset" in t for t in titles)
+  assert any("包络" in t for t in titles)
   # 图例统一放 figure 顶部（不在每个子图里重复）
   assert fig.legends, "缺少统一图例"
   labels = [t.get_text() for t in fig.legends[0].get_texts()]
@@ -116,3 +123,65 @@ def test_plot_comparison_scales_with_many_runs() -> None:
   fig = plot_comparison(runs, names)
   assert fig.get_figheight() > 10          # 默认 8.6 + 多行摘要
   assert len(fig.legends[0].get_texts()) == 20
+
+
+def _long_history(n: int, best_at: int, best_val: float,
+                  final_val: float) -> dict:
+  """构造一份 n 轮的记录：`best_at` 那轮 val loss 最低（模拟早停）。"""
+  epochs = []
+  for i in range(1, n + 1):
+    v = best_val if i == best_at else final_val + (n - i) * 0.01
+    epochs.append({
+        "epoch": i,
+        "train": {"loss": 1.0, "heatmap": 0.5, "offset": 0.1, "cls": 0.05},
+        "val": {"loss": v, "heatmap": v / 2, "offset": 0.1, "cls": 0.05},
+        "lr": 1e-3, "epoch_time": 10.0, "data_wait": 1.0, "gpu_ratio": 0.9,
+        "is_best": i == best_at, "bad_epochs": n - i,
+    })
+  return {
+      "meta": {"ckpt": "models/ckpt_x.pt", "epochs": n, "lr_init": 1e-3,
+               "optimizer": "Adam", "scheduler": "ReduceLROnPlateau",
+               "amp": True, "trainable_params": 100, "total_params": 1000,
+               "val_interval": 1, "early_stopping_patience": 4},
+      "epochs": epochs,
+  }
+
+
+def test_plot_comparison_ranks_by_best_not_final() -> None:
+  """早停时末轮不代表模型好坏：名次要按最优 val loss 排"""
+  # A 早停在第 3 轮（0.30，之后变差）；B 一直练到底、末轮 0.35
+  a = _long_history(12, best_at=3, best_val=0.30, final_val=0.50)
+  b = _long_history(12, best_at=12, best_val=0.35, final_val=0.35)
+  fig = plot_comparison([[a], [b]], ["early_stop", "full"])
+  labels = [t.get_text() for t in fig.legends[0].get_texts()]
+  assert labels[0].startswith("#1") and "early_stop" in labels[0]
+  assert labels[0].endswith("最优@3")
+  assert labels[1].startswith("#2") and "full" in labels[1]
+
+
+def test_plot_comparison_adds_tail_zoom_inset() -> None:
+  """足够长的曲线会在指标图右上角嵌「末段放大」小图"""
+  a = _long_history(12, best_at=8, best_val=0.30, final_val=0.32)
+  fig = plot_comparison([[a], [a]], ["runA", "runB"])
+  assert len(fig.axes) == 10              # 主面板数量不变
+  # 嵌图是 child axes，不在 fig.axes 里
+  insets = [c for ax in fig.axes for c in ax.child_axes]
+  assert len(insets) == 5                 # tr / val / hm / reg / cls 各一个
+  assert all("放大" in c.get_title() for c in insets)
+
+
+def test_plot_comparison_no_inset_for_short_history() -> None:
+  """只有 2 轮时没有「尾巴」可放大，不嵌小图"""
+  fig = plot_comparison([[_fake_history()], [_fake_history()]], ["a", "b"])
+  assert len(fig.axes) == 10
+  assert not any(ax.child_axes for ax in fig.axes)
+
+
+def test_envelope_is_monotonic() -> None:
+  """「最优包络」面板的曲线只能下降（= 早停到这一轮时的最好 val）"""
+  fig = plot_comparison([[_long_history(6, best_at=3, best_val=0.2,
+                                        final_val=0.9)]], ["a"])
+  env_ax = next(ax for ax in fig.axes if "包络" in ax.get_title())
+  line = env_ax.get_lines()[0]
+  y = line.get_ydata()
+  assert all(b <= a + 1e-12 for a, b in zip(y[:-1], y[1:]))

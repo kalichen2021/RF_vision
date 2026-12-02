@@ -171,6 +171,16 @@ def visualize(limit: int | None = None, thr: float = 0.3, topk: int = 30,
 
   # 指定了单张时，直接取那一条样本组成一个 batch，不用跑完整个测试集
   single = index is not None or name is not None
+  if not single:
+    total = len(ds)
+    if limit is None or limit > total:
+      if limit is not None:
+        print(f"--limit {limit} 超过测试集大小，只处理 {total} 张"
+              f"（TRAININGSET_RATIO={TRAININGSET_RATIO}：训练/测试已划分，"
+              f"想要更多测试样本请先加大数据集的 --num）")
+      print(f"测试集共 {total} 张")
+    else:
+      print(f"测试集共 {total} 张，本次只处理前 {limit} 张")
   if single:
     start = resolve_index(ds, index, name)
     batches = [collate_fn([ds[start]])]

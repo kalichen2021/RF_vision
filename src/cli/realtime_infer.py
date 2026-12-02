@@ -7,9 +7,12 @@
     python src/cli/realtime_infer.py -c 1 --thr 0.4     # 换摄像头 / 调阈值
     python src/cli/realtime_infer.py --no-show -n 100   # 不弹窗，跑 100 帧（无显示器环境）
     python src/cli/realtime_infer.py --save             # 按 s 把画面存到 dataset/log/camera/<uuid>
+    python src/cli/realtime_infer.py --record           # 启动即录像（自动命名，落 dataset/log/camera）
+    python src/cli/realtime_infer.py --record out.mp4   # 启动即录像到指定文件
 
-按键：`q` / `ESC` 退出，`s` 保存当前帧快照，`r` / `e` 顺时针 / 逆时针旋转 90°
-（旋转同时作用于显示画面和送进模型的图像），`h` 开 / 关热力图预览窗口。
+按键：`q` / `ESC` 退出，`s` 保存当前帧快照，`v` 开始 / 停止屏幕录制，
+`r` / `e` 顺时针 / 逆时针旋转 90°（旋转同时作用于显示画面和送进模型的图像），
+`h` 开 / 关热力图预览窗口。
 
 预览默认 `--view crop`：窗口里是**居中裁切后的正方形**（和模型真正的输入一样），
 不再是 16:9 的长方形；`--view model` 看缩放到 384 后模型实际看到的画面，
@@ -61,6 +64,10 @@ def build_detector(args: argparse.Namespace) -> CameraDetector:
       rotate=args.rotate,
       input_mode=args.input_mode,
       view=args.view,
+      record=args.record is not None,
+      record_path=(Path(args.record) if args.record else None),
+      record_fps=args.record_fps,
+      record_fourcc=args.record_fourcc,
       show_heatmap=args.heatmap)
 
 
@@ -78,6 +85,17 @@ def main(argv: list[str] | None = None) -> int:
   parser.add_argument("--no-show", action="store_true", help="不弹窗（服务器 / 无显示器）")
   parser.add_argument("--save", action="store_true",
                       help="开启快照：按 s 存到 dataset/log/camera/<uuid>")
+  parser.add_argument("--record", nargs="?", const="", default=None,
+                      metavar="FILE",
+                      help="启动即开始屏幕录制（把预览画面含检测框 / HUD 写成 mp4）；"
+                           "不给文件名则自动存到 dataset/log/camera/record_<时间戳>.mp4；"
+                           "运行时按 v 可随时开关")
+  parser.add_argument("--record-fps", type=float,
+                      default=rtcfg.RECORD_FPS,
+                      help=f"录像文件的帧率（默认 {rtcfg.RECORD_FPS}）")
+  parser.add_argument("--record-fourcc", default=rtcfg.RECORD_FOURCC,
+                      help=f"录像编码器 fourcc（默认 {rtcfg.RECORD_FOURCC}；"
+                           "可试 avc1 / XVID / MJPG）")
   parser.add_argument("--device", default=None, help="cuda / cpu，缺省自动选择")
   parser.add_argument("--rotate", type=int, default=ccfg.ROTATE, choices=(0, 90, 180, 270),
                       help="初始顺时针旋转角度（运行中按 r/e 调整），显示与推理共用")

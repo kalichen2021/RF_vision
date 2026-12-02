@@ -10,6 +10,7 @@ build/
 dist/
 pip-wheel-metadata/
 *.manifest
+.bak
 
 # ---------- 虚拟环境 ----------
 .venv/

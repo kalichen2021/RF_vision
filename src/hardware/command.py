@@ -16,6 +16,12 @@ CMD_STOP = 0x0A             # 两轴立即停止（Emm_V5 0xFE），应答 0x8A
 CMD_RESET_CLOG = 0x0D       # 解除堵转保护 + 重新使能，应答 0x8D
 CMD_VEL_TEST = 0x0E         # 速度模式测试（排查位置模式不动），应答 0x8E
 CMD_ENC_CAL = 0x0F          # 触发编码器校准（必须空载！），应答 0x8F
+CMD_CAN_RESET = 0x12        # 强制重启 CAN 总线，应答 0x92
+CMD_SET_MOTION = 0x13       # 运行时设速度/加速度，应答 0x93
+CMD_SET_MODE = 0x14         # 设置运动方式：0=位置 1=速度（默认），应答 0x94
+
+MOVE_MODE_POSITION = 0
+MOVE_MODE_VELOCITY = 1
 
 
 STATUS = {
@@ -209,15 +215,184 @@ def query_arrived(axis: str, timeout=0.3):
   return None
 
 
-def move(axis: str, deg: float, wait=True, timeout=2, poll=0.02):
+def read_pos(axis: str):
+  """只读某轴的实时位置（脉冲）；读不到返回 None。"""
+  res = query_arrived(axis)
+  if isinstance(res, tuple) and len(res) == 4 and isinstance(res[0], bool):
+    return res[2]
+  return None
+
+
+def wait_still(axes=('yaw', 'pitch'), stable=2, timeout=5.0, poll=0.03):
+  """等到指定轴的位置连续 stable 次不再变化（默认两轴都真正停稳）。
+
+  用于串行扫描：保证上一步完全停下再发下一步，避免两轴看起来“一起动”。
+  返回 True=已停稳，False=超时（此时不建议继续发命令）。
+  """
+  prev = {}
+  same = {a: 0 for a in axes}
+  fails = 0
+  t0 = time.time()
+
+  while time.time() - t0 < timeout:
+    got_any = False
+    for a in axes:
+      cur = read_pos(a)
+      if cur is not None:
+        got_any = True
+      if cur is not None and prev.get(a) == cur:
+        same[a] += 1
+      else:
+        same[a] = 0
+      prev[a] = cur
+
+    # 连续读不到位置（总线/固件忙）时立即退出，避免把固件主循环堵死
+    fails = 0 if got_any else fails + 1
+    if fails >= 5:
+      print('   !! 连续多次读不到位置，停止等待（检查 CAN / 重新上电）')
+      return False
+
+    if all(same[a] >= stable for a in axes):
+      return True
+    time.sleep(poll)
+
+  return False
+
+
+def set_speed(rpm=None, acc=None):
+  """运行时设置两轴的运动速度/加速度（不写 EEPROM，掉电恢复固件默认）。
+
+  rpm: 电机转速，**支持小数**（如 0.5、1.5）。
+       >=1 且为整数时按整数 RPM 下发；否则切到 0.1 RPM 单位（0.1 分辨率）。
+  acc: 加速度档位 0~255（0 = 直接启动、无加减速曲线），不给则保持当前值。
+
+  ⚠ 0.1 RPM 依赖驱动器「命令速度值缩小 10 倍」参数（Emm_V5 Y42 才有）；
+    如果设完没变慢，说明这颗驱动器不支持该参数。
+  ⚠ 速度调很慢后，move() 的 timeout 也要相应加大。
+  """
+  if rpm is None and acc is None:
+    print('!! 至少给 rpm 或 acc 之一')
+    return None
+
+  if rpm is None:
+    unit, vel = 0, 0                       # 只改加速度
+    text = '速度不变'
+  else:
+    r = float(rpm)
+    if r >= 1.0 and abs(r - round(r)) < 1e-9:
+      unit, vel = 0, int(round(r))         # 整数 RPM
+      text = f'{vel} RPM'
+    else:
+      unit, vel = 1, max(1, int(round(r * 10)))
+      text = f'{vel / 10:.1f} RPM'
+
+  a = 0xFF if acc is None else (int(acc) & 0xFF)
+  data = bytes([unit]) + struct.pack('>H', max(0, min(vel, 65535))) + bytes([a])
+
+  ack = send(build_frame(CMD_SET_MOTION, data))
+  if ack:
+    describe(ack)
+    print(f'   速度已设为 {text}' + ('' if acc is None else f', acc={a}'))
+  else:
+    print('!! 设置速度命令没收到应答')
+  return ack
+
+
+def set_move_mode(mode='velocity'):
+  """设置固件的运动方式（两轴共用）。
+
+  'velocity'（默认）：速度模式 + 位置反馈闭环——固件自己读 CPOS，
+                      到窗口就停、方向偏了自动反向，不依赖驱动器位置模式。
+  'position'        ：位置模式（发绝对目标，依赖驱动器位置环）。
+
+  注意：位置读取仍然需要驱动器处于**闭环模式**（cpos 才有意义）。
+  """
+  m = MOVE_MODE_POSITION if str(mode).lower().startswith('p') else MOVE_MODE_VELOCITY
+  ack = send(build_frame(CMD_SET_MODE, bytes([m])))
+  if ack:
+    describe(ack)
+    print(f"   运动方式: {'位置模式' if m == MOVE_MODE_POSITION else '速度模式(默认)'}")
+  else:
+    print('!! 设置运动方式命令没收到应答')
+  return ack
+
+
+def listen(seconds=3.0, show_all=True):
+  """直接监听串口，把收到的每一帧打印出来（不断发命令，只看）。
+
+  用途：判断 STM32 主循环 / UART 是否还活着。
+    - 每秒能看到 0x90 心跳：固件活着、UART TX 正常
+    - 什么都收不到：STM32 侧挂了，或 TX 线/COM 口问题
+  """
+  if ser is None:
+    raise RuntimeError('请先 open_port()')
+
+  ser.reset_input_buffer()
+  buf = bytearray()
+  t0 = time.time()
+  print(f'监听 {seconds:.0f}s …')
+
+  while time.time() - t0 < seconds:
+    buf += ser.read(ser.in_waiting or 1)
+    for cmd, seq, data in parse_all(buf):
+      name = {0x90: 'HEARTBEAT', 0x83: 'STATUS', 0x89: 'ARRIVE', 0x8D: 'CLOG',
+              0x92: 'CAN_RESET', 0x93: 'SET_MOTION', 0x8A: 'STOP',
+              0x81: 'YAW', 0x82: 'PITCH', 0x8E: 'VEL', 0x8F: 'ENCCAL'}.get(cmd, '')
+      extra = ''
+      if cmd == 0x90 and len(data) >= 3:
+        extra = f'  count={data[0]} txFail低8={data[1]} 队列={data[2]}'
+      elif show_all:
+        extra = f'  data={data.hex(" ")}'
+      print(f'  {time.time() - t0:5.1f}s  cmd=0x{cmd:02X}({name}) seq={seq}{extra}')
+
+  return None
+
+
+def check_can(axis='yaw'):
+  """CAN 链路自检：做一次会真正往 CAN 发帧的操作，比较 txFail 前后变化。
+
+  返回 True=发送正常，False=发送失败（总线/接线/驱动器问题），None=串口不通。
+
+  注意：`ackMask` 是粘性标志（收到过一次就一直是 1），不能用来判断“现在通不通”；
+  `txFail / errCnt` 是累计值，必须比较**前后差值**。
+  """
+  info1 = query_status()
+  if not info1:
+    return None
+
+  query_arrived(axis)          # 会触发固件发 0x36 读位置（一次 CAN 发送）
+
+  info2 = query_status()
+  if not info2:
+    return None
+
+  d_tx = info2['txFail'] - info1['txFail']
+  d_err = info2['errCnt'] - info1['errCnt']
+  ok = (d_tx == 0)
+
+  print(f"CAN 自检: txFail +{d_tx}, errCnt +{d_err} -> "
+        f"{'正常' if ok else '发送失败'}")
+  print(f"  ackMask={info2['ackMask']}")
+  if not ok:
+    print('  处理：1) 断电重启驱动器  2) 查 CAN_H/CAN_L、两端 120Ω、共地  '
+          '3) c.can_reset()（需固件支持 0x12）')
+  return ok
+
+
+def move(axis: str, deg: float, mode='nearest', wait=True, timeout=10.0, poll=0.02,
+         settle=0.05, on_tick=None):
   """axis: 'yaw' / 'pitch'，deg: 0~360 度
 
-  wait=True 时本函数会阻塞，直到驱动器真的到了目标位置
-  （固件用 0x36 读实时位置，|目标脉冲 - 当前脉冲| <= 到位窗口才回 arrived=1）。
+  mode: 'nearest'（就近，最短角度） / 'farthest'（就远，反方向绕一整圈）
+  wait=True 时本函数会阻塞，直到驱动器真的到了目标位置。
+  settle: 判定到位后再确认位置稳定的时间（秒），避免上一轴还没停稳就发下一轴。
+  on_tick: 可选回调，每次轮询时调用一次（用于移动期间刷新预览/处理事件）。
 
   返回: 动作命令的 ACK 列表（send() 的结果），失败返回 None。
   """
-  frame = frame_yaw(deg) if axis == 'yaw' else frame_pitch(deg)
+  m = 1 if mode == 'farthest' else 0
+  cmd = CMD_YAW if axis == 'yaw' else CMD_PITCH
+  frame = build_frame(cmd, angle_to_data(deg) + bytes([m]))
   ack = send(frame)
   if not ack:
     print('!! 没收到应答：检查接线 / 波特率 / STM32 是否在跑协议模式')
@@ -236,15 +411,27 @@ def move(axis: str, deg: float, wait=True, timeout=2, poll=0.02):
   first = True
   last_err = None
   shown = None
+  still_cpos = None          # 到位后用于确认位置不再变化
+  bad = 0                    # 连续无应答计数
   while time.time() - t0 < timeout:
+    if on_tick is not None:
+      try:
+        on_tick()
+      except Exception:      # noqa: BLE001
+        pass
     res = query_arrived(axis)
 
     if res == 'unsupported':
       print('!! 固件不支持到位查询(0x09)，请先更新 RF_hardware 固件；本次不再等待')
       return ack
     if res is None:
+      bad += 1
+      if bad >= 10:
+        print(f'   !! {axis} 连续 {bad} 次没应答，停止轮询（固件/CAN 可能卡住）')
+        return ack
       time.sleep(poll)
       continue
+    bad = 0
     if isinstance(res, tuple) and res[0] == 'err':
       if first:
         print(f'   {axis} 到位查询失败: {STATUS.get(res[1], hex(res[1]))}')
@@ -266,12 +453,32 @@ def move(axis: str, deg: float, wait=True, timeout=2, poll=0.02):
     if arrived:
       if cpos is None:
         print(f'   ! {axis} 没有真实的实时位置回读，本次“到位”是按运动时长估算的')
+        return ack
+      if still_cpos != cpos:
+        still_cpos = cpos            # 容差判定后再观察一轮，确认真的停住
+        time.sleep(poll)
+        continue
+      time.sleep(settle)             # 额外稳定时间，保证完全停下
       return ack
     time.sleep(poll)
 
   print(f'!! {axis} 等待到位超时（{timeout:.1f}s）'
         f'，最后状态 err={last_err if last_err is not None else "未知"} 脉冲，自动急停')
   stop()
+  return ack
+
+
+def can_reset():
+  """让 STM32 重新初始化 CAN 总线（清错误计数、丢弃挂起的重传）。
+
+  用途：诊断里 txFail 暴涨 / lastError 非 0 / 连急停都回 ERR_MOTOR 时，
+       说明总线进入 error-passive、帧无限重传卡死。先试这个，不行就断电重启。
+  """
+  ack = send(build_frame(CMD_CAN_RESET, bytes([0x00])))
+  if ack:
+    describe(ack)
+  else:
+    print('!! 重启 CAN 命令没收到应答')
   return ack
 
 
@@ -282,6 +489,25 @@ def stop():
     describe(ack)
   else:
     print('!! 急停命令没收到应答')
+  return ack
+
+
+def setup_zero(min_angle_deg: float, axis='', store=True):
+  """把**当前位置**设为驱动器零点，并打印需要在 Gimbal.h 里填的偏移值。
+
+  用法：手动把云台摆到工作范围的最小角（例如 yaw 摆到 -50°），然后调用：
+
+      setup_zero(-50, axis='yaw')   -> 打印 GIMBAL_YAW_ZERO_OFFSET_X10 = 500
+      setup_zero(-20, axis='pitch') -> 打印 GIMBAL_PITCH_ZERO_OFFSET_X10 = 200
+
+  为什么要这么做：这颗驱动器只接受非负绝对目标，零点必须在工作范围一端，
+  否则反向运动会被迫绕一整圈。
+  """
+  ack = set_zero(store=store)
+  off = int(round(abs(min_angle_deg) * 10))
+  name = f'GIMBAL_{axis.upper()}_ZERO_OFFSET_X10' if axis else 'GIMBAL_*_ZERO_OFFSET_X10'
+  print(f'   已把当前位置设为零点；请在 Gimbal.h 里填：')
+  print(f'     #define {name}  {off}U      /* {abs(min_angle_deg):.1f}° */')
   return ack
 
 
@@ -319,7 +545,7 @@ def vel_test(axis: str, rpm=30, direction=0, seconds=1.0):
   return ack
 
 
-def encoder_cal(axis: str, wait=6.0):
+def encoder_cal(axis: str, wait=10.0):
   """触发驱动器编码器校准（Emm_V5 0x06 0x45 0x6B）。
 
   ⚠ 必须先把电机从负载上拆下（空载）！带负载校准会把错误数据写进去。
@@ -344,13 +570,14 @@ def encoder_cal(axis: str, wait=6.0):
   return ack
 
 
-def move_both(deg: float):
+def move_both(deg: float, mode='nearest'):
   """命令字 0x00：两台电机一起动到同一角度
 
   固件会分别按 yaw / pitch 各自的增量下发位置命令，
-  不依赖两台驱动器地址是否相同。
+  不依赖两台驱动器地址是否相同。mode: 'nearest' / 'farthest'。
   """
-  ack = send(build_frame(0x00, angle_to_data(deg)))
+  m = 1 if mode == 'farthest' else 0
+  ack = send(build_frame(0x00, angle_to_data(deg) + bytes([m])))
   if ack:
     describe(ack)
   else:
