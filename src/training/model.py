@@ -3,6 +3,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torchvision
 import os
+import math
 from collections.abc import Sequence
 
 from configs.training_cfg import TrainingConfig
@@ -26,7 +27,8 @@ class CenterNetDigit(nn.Module):
   """CenterNet-style digit heatmap, offset, and classification model."""
 
   def __init__(self, num_classes: int = 10, dropout: float = 0.0,
-               feat_stride: int | None = None) -> None:
+               feat_stride: int | None = None,
+               loss_logvar_init: float | None = None) -> None:
     """Initialize the backbone and prediction heads.
 
     Args:
@@ -40,6 +42,8 @@ class CenterNetDigit(nn.Module):
             4 时会在 backbone 后面插一个一倍上采样，把 384 输入的特征图
             从 48x48 提到 96x96，定位更细（head 算力约 x4）；
             8 时保持旧行为（48x48）。None 时读 `TrainingConfig.FEAT_STRIDE`。
+        loss_logvar_init (float | None): 三路 loss 的不确定性加权参数
+            `log σ²` 初值；None 时读 `TrainingConfig.LOSS_LOGVAR_INIT`。
     """
     super().__init__()
     dropout = float(dropout)
@@ -95,6 +99,11 @@ class CenterNetDigit(nn.Module):
     self.reg_head =_head(8)
     # 每格 10 类 digits (B,10,h,w)
     self.cls_head = _head(num_classes)
+    # 三路 loss 的不确定性加权参数：log σ²，顺序 (heatmap, offset, cls)。
+    # 它随模型一起训练（进 state_dict），推理不用它，但需要存在以兼容加载。
+    init = float(TrainingConfig.LOSS_LOGVAR_INIT if loss_logvar_init is None
+                 else loss_logvar_init)
+    self.loss_log_var = nn.Parameter(torch.full((3,), init, dtype=torch.float32))
     # 结构元信息：保存 checkpoint 时一并写出去，推理端可据此对齐结构
     # （不是 Parameter/Buffer，不会进 state_dict）
     self.num_classes = int(num_classes)
@@ -232,6 +241,8 @@ def total_loss(
     l_hm: float = 1.0,
     l_reg: float = 1.0,
     l_cls: float = 1.0,
+    log_var: torch.Tensor | None = None,
+    weight_mode: str = "fixed",
 ) -> tuple[torch.Tensor, tuple[float, float, float]]:
   """Calculate the combined heatmap, offset, and classification loss.
 
@@ -243,13 +254,17 @@ def total_loss(
       reg_t (torch.Tensor): Ground-truth offset map.
       cls_t (torch.Tensor): Ground-truth class labels.
       mask (torch.Tensor): Valid-position mask.
-      l_hm (float): Heatmap-loss weight.
-      l_reg (float): Offset-loss weight.
-      l_cls (float): Classification-loss weight.
+      l_hm (float): Heatmap-loss weight（fixed 模式生效）.
+      l_reg (float): Offset-loss weight（fixed 模式生效）.
+      l_cls (float): Classification-loss weight（fixed 模式生效）.
+      log_var (torch.Tensor | None): `log σ²`，形状 `(3,)`，顺序
+          (heatmap, offset, cls)；uncertainty 模式必需。
+      weight_mode (str): `"fixed"`（默认，向后兼容）或 `"uncertainty"`。
 
   Returns:
       tuple[torch.Tensor, tuple[float, float, float]]: Total loss and
       a tuple containing the heatmap, offset, and classification losses.
+      `parts` 始终是**未加权**的分量，便于日志对比。
   """
   L_hm = focal_loss(hm_p, hm_t)
   m = mask.bool()
@@ -258,9 +273,31 @@ def total_loss(
   reg_t_m = reg_t.permute(0, 2, 3, 1)[m]
   cls_p_m = cls_p.permute(0, 2, 3, 1)[m]
   cls_t_m = cls_t[m]
-  
+
   L_reg = F.smooth_l1_loss(reg_p_m, reg_t_m) if reg_p_m.numel() else reg_p.sum() * 0
   L_cls = F.cross_entropy(cls_p_m, cls_t_m) if cls_p_m.numel() else cls_p.sum() * 0
-  total_loss = l_hm * L_hm + l_reg * L_reg + l_cls * L_cls
+
+  mode = str(weight_mode).lower()
+  if mode == "uncertainty":
+    if log_var is None:
+      raise ValueError("weight_mode='uncertainty' 必须传入 log_var（log σ²）")
+    s = log_var.reshape(-1)
+    if s.numel() < 3:
+      raise ValueError(f"log_var 至少要有 3 个元素，收到 {tuple(s.shape)}")
+    # 有效权重限幅：不限制时，量级极小的 cls 会被抬到几百倍，
+    # 反过来压制 heatmap 的共享特征（限幅同时避免 exp 溢出）
+    w_lo, w_hi = sorted(float(v) for v in
+                        getattr(TrainingConfig, "LOSS_WEIGHT_CLAMP",
+                                (0.05, 10.0)))
+    w_lo, w_hi = max(w_lo, 1e-6), max(w_hi, max(w_lo, 1e-6))
+    s_eff = s[:3].clamp(min=-math.log(w_hi), max=-math.log(w_lo))
+    # L = Σ 0.5*exp(-s_i)*L_i + 0.5*s_i（Gaussian NLL），s_i 可学习
+    w = torch.exp(-s_eff)
+    total_loss = (0.5 * (w[0] * L_hm.float() + w[1] * L_reg.float()
+                        + w[2] * L_cls.float()) + 0.5 * s_eff.sum())
+  elif mode == "fixed":
+    total_loss = l_hm * L_hm + l_reg * L_reg + l_cls * L_cls
+  else:
+    raise ValueError(f"weight_mode 应为 'fixed' 或 'uncertainty'，收到 {weight_mode!r}")
   # 不在这里 .item()：保持为 tensor，避免每个 batch 四次 CUDA 同步
   return total_loss, (L_hm, L_reg, L_cls)

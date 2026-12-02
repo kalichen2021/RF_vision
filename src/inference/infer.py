@@ -170,6 +170,15 @@ class Inferer:
             f"权重是用 dropout={ckpt_dropout} 训练的，但传入的模型是 "
             f"dropout={model_dropout}；请用 CenterNetDigit(dropout={ckpt_dropout}) 构造")
 
+    # 旧权重没有不确定性加权参数 loss_log_var（推理也用不到）：
+    # 用当前模型初值补齐，避免 strict 加载在无关的训练参数上报错
+    if isinstance(state, dict):
+      cur = model.state_dict()
+      fill = {k: cur[k] for k in (set(cur) - set(state))
+              if k.startswith("loss_log_var")}
+      if fill:
+        state = {**state, **fill}
+
     # strict=True：键名或形状不匹配就当场报错，避免带病推理
     try:
       model.load_state_dict(state)

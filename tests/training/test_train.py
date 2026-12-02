@@ -54,6 +54,21 @@ def test_load_model_missing_checkpoint(tmp_path) -> None:
     trainer._load_model(model)
 
 
+def test_load_model_tolerates_missing_loss_logvar(tmp_path) -> None:
+  """旧权重没有 loss_log_var（不确定性加权是后加的），加载时应保留初值。"""
+  src = CenterNetDigit(num_classes=10)
+  state = {k: v for k, v in src.state_dict().items()
+           if not k.startswith("loss_log_var")}
+  ckpt = tmp_path / "old.pt"
+  torch.save(state, ckpt)
+
+  model = CenterNetDigit(num_classes=10)
+  trainer = Trainer(epochs=1, device="cpu", ckpt_path=ckpt)
+  trainer._load_model(model)
+
+  assert torch.equal(model.loss_log_var.detach(), torch.zeros(3))
+
+
 def test_single(tmp_path) -> None:
   """只训练一次（空 dataloader：验证前向前的准备流程不报错）"""
   model = CenterNetDigit(num_classes=10)

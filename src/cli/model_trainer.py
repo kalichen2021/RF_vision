@@ -73,17 +73,29 @@ def build_loaders(batch_size: int | None = None,
       worker_init_fn=_worker_init if num_workers > 0 else None,
   )
 
-  ds = DigitDataset(PathConfig.DATASET_LABEL_JSON, PathConfig.SELECT_IMGSET,
-                    tc.TRAININGSET_RATIO)
+  # 优先用 `src/training/split.py` 产出的分层文件：train / val 的面积分布严格一致；
+  # 没有 split 文件时退回旧行为（按 TRAININGSET_RATIO 取前 80% / 后 20%）。
+  img_dir = PathConfig.SELECT_IMGSET
+  train_json = Path(img_dir) / "train.json"
+  val_json = Path(img_dir) / "val.json"
+  if train_json.exists() and val_json.exists():
+    ds = DigitDataset(train_json, img_dir, 1.0)
+    ds_test = DigitDataset(val_json, img_dir, 1.0)
+    split_source = f"{train_json.name} + {val_json.name}"
+  else:
+    ds = DigitDataset(PathConfig.DATASET_LABEL_JSON, img_dir,
+                      tc.TRAININGSET_RATIO)
+    ds_test = DigitDataset(PathConfig.DATASET_LABEL_JSON, img_dir,
+                           tc.TRAININGSET_RATIO, mode="testing")
+    split_source = f"ratio={tc.TRAININGSET_RATIO:g}"
+  # 供 CLI 打印，不影响 DataLoader
+  ds.split_source = split_source
+
   dl = DataLoader(ds, batch_size=batch_size, shuffle=True,
                   collate_fn=collate_fn, **common)
-
-  ds_test = DigitDataset(PathConfig.DATASET_LABEL_JSON, PathConfig.SELECT_IMGSET,
-                         tc.TRAININGSET_RATIO, mode="testing")
   dl_test = DataLoader(ds_test, batch_size=batch_size, shuffle=False,
                        collate_fn=collate_fn, **common)
   return ds, dl, ds_test, dl_test
-
 
 def build_opt(model: "torch.nn.Module", lr: float | None = None
               ) -> "torch.optim.Optimizer":
@@ -181,6 +193,9 @@ def main() -> None:
   # 控制台输出的格式 / 级别统一在这里配置（src 模块内部只发 logger）
   setup_logging()
 
+  from rich.console import Console
+  console = Console(highlight=False)
+
   # torch 默认按逻辑核数开线程（这台机器是 14），会和 DataLoader 抢 CPU
   if tc.TORCH_NUM_THREADS:
     torch.set_num_threads(int(tc.TORCH_NUM_THREADS))
@@ -190,16 +205,19 @@ def main() -> None:
   model = CenterNetDigit(num_classes=10, dropout=tc.DROPOUT)
   ckpt_path = PathConfig.MODELS_DIR / f"ckpt_{LogConfig.UUID}.pt"
 
-  print(f"使用设备: {dev} | DataLoader workers={tc.NUM_WORKERS} | "
-        f"batch={tc.BATCH_SIZE} | amp={tc.USE_AMP} | "
-        f"torch_threads={torch.get_num_threads()}")
-  print(f"使用数据集：{PathConfig.SELECT_IMGSET}"
-        f" | {len(ds)} + {len(ds_test)} = {len(ds) + len(ds_test)} 张")
+  console.print(f"[bold]设备[/] {dev} | workers=[cyan]{tc.NUM_WORKERS}[/] | "
+                f"batch=[cyan]{tc.BATCH_SIZE}[/] | amp={tc.USE_AMP} | "
+                f"threads={torch.get_num_threads()}")
+  console.print(f"[bold]数据集[/] {PathConfig.SELECT_IMGSET}"
+                f"（{getattr(ds, 'split_source', f'ratio={tc.TRAININGSET_RATIO:g}')}）"
+                f" | [cyan]{len(ds)}[/] + [cyan]{len(ds_test)}[/] = "
+                f"[cyan]{len(ds) + len(ds_test)}[/] 张")
 
   # 验证集：每 VAL_INTERVAL 轮跑一次（best / 早停 / 降 lr **只**看它）
   val_dl = dl_test if tc.VALIDATE_EVERY_EPOCH else None
   if val_dl is None:
-    print("警告：VALIDATE_EVERY_EPOCH=False，本次训练不会选 best / 不会早停 / 不降 lr")
+    console.print("[yellow]警告：VALIDATE_EVERY_EPOCH=False，"
+                  "本次训练不会选 best / 不会早停 / 不降 lr[/]")
   # 训练记录 JSON：两阶段各一份，逐轮追加写盘（dataset/log/train/）
   train_log_dir = PathConfig.LOG_DIR / "train"
   head_record = (train_log_dir / f"train_{LogConfig.UUID}_head.json"
@@ -207,8 +225,10 @@ def main() -> None:
   finetune_record = (train_log_dir / f"train_{LogConfig.UUID}_finetune.json"
                      if tc.SAVE_TRAIN_LOG else None)
   if head_record is not None:
-    print(f"训练记录会实时写入: {train_log_dir}\\train_{LogConfig.UUID}_*.json")
-  print(f"权重旁的参数快照: {ckpt_path.with_suffix('.json')}")
+    console.print(f"[bold]训练记录[/] {train_log_dir}\\train_{LogConfig.UUID}_*.json")
+  console.print(f"[bold]权重快照[/] {ckpt_path.with_suffix('.json')}")
+  console.print(f"[bold]rich 表格[/] {'on' if tc.RICH_DISPLAY else 'off'}"
+                "（重定向输出时自动退回日志）")
 
   # 阶段一：冻结 backbone，只训三个 head（学习率可以大一点，轮数少一些）
   opt = build_opt(model, tc.LR_HEAD)

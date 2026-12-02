@@ -74,3 +74,38 @@ def test_loss(batch: tuple) -> None:
 
   assert torch.equal(weight, before), "backward 不该改参数"
   assert weight.grad is not None and weight.grad.abs().sum() > 0, "梯度没流到 backbone"
+
+
+def test_loss_fixed_weights(batch: tuple) -> None:
+  """fixed 模式就是三路分量按 l_hm / l_reg / l_cls 加权求和。"""
+  imgs, quads_list, digits_list = batch
+  fh = fw = imgs.shape[2] // TrainingConfig.FEAT_STRIDE
+  hm_t, reg_t, cls_t, mask = build_target(quads_list, digits_list, fh, fw)
+
+  model = CenterNetDigit(num_classes=10)
+  hm_p, reg_p, cls_p = model(imgs)
+  loss, (l_hm, l_reg, l_cls) = total_loss(
+      hm_p, reg_p, cls_p, hm_t, reg_t, cls_t, mask,
+      l_hm=1.0, l_reg=2.0, l_cls=3.0)
+
+  expected = (float(l_hm.detach()) + 2.0 * float(l_reg.detach())
+              + 3.0 * float(l_cls.detach()))
+  assert float(loss.detach()) == pytest.approx(expected, rel=1e-5)
+
+
+def test_loss_uncertainty_learns_logvar(batch: tuple) -> None:
+  """uncertainty 模式的 log σ² 是模型参数，反传后应拿到非零梯度。"""
+  imgs, quads_list, digits_list = batch
+  fh = fw = imgs.shape[2] // TrainingConfig.FEAT_STRIDE
+  hm_t, reg_t, cls_t, mask = build_target(quads_list, digits_list, fh, fw)
+
+  model = CenterNetDigit(num_classes=10)
+  hm_p, reg_p, cls_p = model(imgs)
+  loss, _parts = total_loss(hm_p, reg_p, cls_p, hm_t, reg_t, cls_t, mask,
+                            weight_mode="uncertainty",
+                            log_var=model.loss_log_var)
+
+  assert torch.isfinite(loss)
+  loss.backward()
+  grad = model.loss_log_var.grad
+  assert grad is not None and grad.abs().sum() > 0, "log_var 没拿到梯度"

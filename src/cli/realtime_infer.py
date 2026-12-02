@@ -31,6 +31,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from configs.camera_cfg import CameraConfig as ccfg
+from configs.hardware_cfg import Device as device
 from configs.log import LogConfig
 from configs.path import PathConfig
 from configs.realtime_cfg import RealtimeConfig as rtcfg
@@ -43,7 +44,6 @@ from src.utils.logging_tools import setup_logging
 
 def build_detector(args: argparse.Namespace) -> CameraDetector:
   """按命令行参数组装 Inferer + CameraDetector"""
-  device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
   # dropout 必须与训练时一致，否则 head 结构不同、权重加载会键名错位
   model = CenterNetDigit(num_classes=10, dropout=TrainingConfig.DROPOUT)
   inferrer = Inferer(model, PathConfig.SELECT_MODEL, device=device)

@@ -46,6 +46,21 @@ class TrainingConfig:
 
   TRAININGSET_RATIO: float = 0.8
 
+  # --------三路联合监督的权重--------
+  # "uncertainty"：可学习的不确定性加权（Kendall & Gal）
+  #   L = Σ 0.5*exp(-s_i)*L_i + 0.5*s_i，s_i = log σ_i²，随模型一起训练
+  # "fixed"      ：按 LOSS_WEIGHTS 固定加权（即旧行为，只是权重可配）
+  LOSS_WEIGHT_MODE: str = "uncertainty"
+  # fixed 模式的三路权重 (heatmap, offset, classification)
+  LOSS_WEIGHTS: tuple[float, float, float] = (1.0, 1.0, 0.5)
+  # uncertainty 模式的 log σ² 初值：0 = σ=1，等价于按原始量级相加
+  LOSS_LOGVAR_INIT: float = 0.0
+  # 有效权重 exp(-s) 的上下限：cls 的原始量级比 hm 小 2 个数量级，
+  # 不限幅时它会被自动抬到几百倍，可能反过来干扰 heatmap 的共享特征
+  LOSS_WEIGHT_CLAMP: tuple[float, float] = (0.05, 10.0)
+  # 各分量 loss 的 EMA 系数（只用于日志 / 记录，不参与反传）
+  LOSS_EMA_BETA: float = 0.98
+
   # --------训练超参--------
   DROPOUT: float = 0.3              # head 里的 Dropout2d 概率（0 表示不加）
   EARLY_STOPPING_PATIENCE: int = 4  # 连续多少轮监控指标没变好就停
@@ -60,6 +75,8 @@ class TrainingConfig:
 
   # 训练记录（每轮 train / val 指标）写到 dataset/log/train/<uuid>.json
   SAVE_TRAIN_LOG: bool = True
+  # 交互终端里用 rich 实时表格展示每轮指标（重定向 / pytest 捕获时自动关闭）
+  RICH_DISPLAY: bool = True
 
   # ReduceLROnPlateau：val loss 连续 LR_PLATEAU_PATIENCE 轮没变好就乘 LR_PLATEAU_FACTOR
   LR_PLATEAU_FACTOR: float = 0.5

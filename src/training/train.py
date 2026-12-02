@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 import time
 from pathlib import Path
 from typing import Any, Iterable
@@ -12,6 +13,7 @@ from src.utils.logging_tools import get_logger
 
 from configs.training_cfg import TrainingConfig
 from .dataset import batch_to_torch
+from .display import TrainDisplay
 from .model import CenterNetDigit, build_target, total_loss
 
 # 只发日志，不直接 print：输出格式 / 级别由 CLI 入口的 setup_logging() 决定
@@ -50,6 +52,8 @@ class Trainer:
       torch.backends.cudnn.benchmark = True
     # 当前被冻结的 backbone 子模块下标（冻结块的 BN 要在每个 epoch 重新切回 eval）
     self._frozen_blocks: set[int] = set()
+    # 各分量 loss 的指数滑动平均（只用于日志 / 记录）
+    self._loss_ema: dict[str, float] = {}
 
   def _load_model(self, model: CenterNetDigit,
                   ckpt_path: str | Path | None = None) -> CenterNetDigit:
@@ -77,7 +81,16 @@ class Trainer:
       state = state["state_dict"]
 
     # strict=True：键名或形状不匹配就当场报错，避免带病推理
-    model.load_state_dict(state)
+    # 例外：旧权重没有 loss_log_var（不确定性加权是后加的），保留模型初值即可
+    try:
+      model.load_state_dict(state)
+    except RuntimeError as exc:
+      missing, unexpected = model.load_state_dict(state, strict=False)
+      bad_missing = [k for k in missing if not k.startswith("loss_log_var")]
+      if bad_missing or unexpected:
+        raise RuntimeError(
+            f"权重与模型结构不匹配：缺失 {bad_missing[:5]}，多余 {unexpected[:5]}"
+        ) from exc
     return model
 
   def freeze_backbone(self, model: CenterNetDigit,
@@ -152,6 +165,20 @@ class Trainer:
                    encoding="utf-8")
     tmp.replace(self.records_path)
 
+  @staticmethod
+  def _loss_kwargs(model: CenterNetDigit) -> dict[str, Any]:
+    """按 `TrainingConfig.LOSS_WEIGHT_MODE` 组装 `total_loss` 的权重参数。
+
+    - uncertainty：传入模型自带的 `loss_log_var`（会参与梯度更新）；
+    - fixed      ：传入 `LOSS_WEIGHTS` 的三路固定权重（旧行为）。
+    """
+    mode = str(getattr(TrainingConfig, "LOSS_WEIGHT_MODE", "fixed")).lower()
+    if mode == "uncertainty":
+      return {"weight_mode": mode, "log_var": model.loss_log_var}
+    w = tuple(getattr(TrainingConfig, "LOSS_WEIGHTS", (1.0, 1.0, 1.0)))
+    return {"weight_mode": "fixed",
+            "l_hm": float(w[0]), "l_reg": float(w[1]), "l_cls": float(w[2])}
+
   @torch.no_grad()
   def _eval_losses(self, model: CenterNetDigit, dataloader: DataLoader
                    ) -> tuple[float, float, float, float, float]:
@@ -189,7 +216,8 @@ class Trainer:
 
       with torch.amp.autocast(device_type, enabled=amp_enabled):
         hm_p, reg_p, cls_p = model(imgs)
-        loss, parts = total_loss(hm_p, reg_p, cls_p, hm_t, reg_t, cls_t, mask)
+        loss, parts = total_loss(hm_p, reg_p, cls_p, hm_t, reg_t, cls_t, mask,
+                                 **self._loss_kwargs(model))
       # 用 tensor 累加，不调 .item()：避免每个 batch 多次 CUDA 同步
       agg[0] += loss.detach()
       for i, p in enumerate(parts, start=1):
@@ -256,6 +284,7 @@ class Trainer:
 
     # 训练记录（JSON）的元信息
     self._records = []
+    self._loss_ema = {}
     self._best_metric = float("inf")
     self._meta = {
         "ckpt": str(self.ckpt_path),
@@ -283,6 +312,18 @@ class Trainer:
     bad_epochs = 0
     epochs_run = self.epochs        # 实际跑了几轮（早停时会被改小）
 
+    # rich 实时表格：只在交互终端启用，重定向 / pytest 捕获时自动退回 logger 输出
+    stage = str(self.extra_meta.get("stage") or "train")
+    header = (f"[{stage}] device={self.device} | epochs={self.epochs} | "
+              f"lr={lr:g} | amp={'on' if amp_enabled else 'off'} | "
+              f"params {n_train:,}/{n_total:,} "
+              f"({n_train / max(n_total, 1) * 100:.1f}%)")
+    display = TrainDisplay(header=header, total_epochs=self.epochs,
+                           enabled=(bool(getattr(TrainingConfig, "RICH_DISPLAY", True))
+                                    and sys.stdout.isatty()))
+    display.open()
+    n_batches = len(dataloader) if hasattr(dataloader, "__len__") else 0
+
     for epoch in range(self.epochs):
       model.train()
       self._set_frozen_bn_eval(model)      # 冻结块的 BN 保持推理态
@@ -290,7 +331,8 @@ class Trainer:
       epoch_start = time.perf_counter()
       data_wait = 0.0                      # 等 dataloader 出数据的累计时间
       last = epoch_start
-      for batch in dataloader:
+      display.start_epoch(epoch + 1, n_batches)
+      for bi, batch in enumerate(dataloader, 1):
         now = time.perf_counter()
         data_wait += now - last            # 上一轮 step 结束到收到这个 batch
         imgs, quads_list, digits_list = batch_to_torch(batch)
@@ -307,7 +349,8 @@ class Trainer:
         with torch.amp.autocast(device_type, enabled=amp_enabled):
           hm_p, reg_p, cls_p = model(imgs)
           loss, parts = total_loss(
-              hm_p, reg_p, cls_p, hm_t, reg_t, cls_t, mask)
+              hm_p, reg_p, cls_p, hm_t, reg_t, cls_t, mask,
+              **self._loss_kwargs(model))
 
         optimizer.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
@@ -315,10 +358,18 @@ class Trainer:
         scaler.update()
         for i, v in enumerate((loss.detach(), *(p.detach() for p in parts))):
           agg[i] += v
+        if display.enabled and (bi % 10 == 0 or bi == n_batches):
+          display.update(bi, f"loss {float(agg[0].detach()) / bi:.4f}")
         last = time.perf_counter()
 
       n = max(len(dataloader), 1)
       loss_avg, hm_avg, reg_avg, cls_avg = (float(v) / n for v in agg)
+
+      # 各分量 loss 的 EMA（只记录，不参与反传）：比单轮波动更稳，便于看趋势
+      beta = float(getattr(TrainingConfig, "LOSS_EMA_BETA", 0.98))
+      for _k, _v in (("hm", hm_avg), ("reg", reg_avg), ("cls", cls_avg)):
+        _prev = self._loss_ema.get(_k)
+        self._loss_ema[_k] = _v if _prev is None else beta * _prev + (1 - beta) * _v
 
       # 每 val_interval 轮（以及最后一轮）跑一次验证：
       # 早停 / best 权重 / 降 lr **只**看验证 loss（没有验证集就全部跳过）
@@ -358,6 +409,15 @@ class Trainer:
         note = "  (skip val)"
       self._best_metric = best_metric
 
+      # 当前三路有效权重（uncertainty 模式下 exp(-s)，s 随训练更新）
+      w_mode = str(getattr(TrainingConfig, "LOSS_WEIGHT_MODE", "fixed")).lower()
+      if w_mode == "uncertainty":
+        log_var_now = model.loss_log_var.detach().float().flatten().tolist()
+        w_now = torch.exp(-model.loss_log_var.detach().float()).flatten().tolist()
+      else:
+        log_var_now = []
+        w_now = list(getattr(TrainingConfig, "LOSS_WEIGHTS", (1.0, 1.0, 1.0)))
+
       # 逐轮记录（有验证结果时把 val 一并写入）
       self._records.append({
           "epoch": epoch + 1,
@@ -373,22 +433,39 @@ class Trainer:
           "is_best": is_best,
           "bad_epochs": bad_epochs,
           "hm_peak": None if val_peak is None else round(val_peak, 6),
+          "loss_ema": {k: round(v, 6) for k, v in self._loss_ema.items()},
+          "loss_weights": [round(float(v), 4) for v in w_now],
+          "loss_log_var": [round(float(v), 4) for v in log_var_now],
       })
       self._save_records()
+      display.end_epoch(self._records[-1])
 
-      _logger.info("Epoch %d/%d, Loss: %.4f, Heatmap: %.4f, Offset: %.4f, "
-                   "Classification: %.4f%s | lr=%.2e | %.1fs, 等数据 %.1fs, "
-                   "GPU≈%.0f%%%s",
-                   epoch + 1, self.epochs, loss_avg, hm_avg, reg_avg, cls_avg,
-                   val_note, lr_now, epoch_time, data_wait, gpu_ratio * 100, note)
+      # rich 视图已经逐轮展示了这些数字；再打日志会冲乱 Live 区域
+      if not display.enabled:
+        _logger.info("Epoch %d/%d, Loss: %.4f, Heatmap: %.4f, Offset: %.4f, "
+                     "Classification: %.4f%s | lr=%.2e | %.1fs, 等数据 %.1fs, "
+                     "GPU≈%.0f%%%s",
+                     epoch + 1, self.epochs, loss_avg, hm_avg, reg_avg, cls_avg,
+                     val_note, lr_now, epoch_time, data_wait, gpu_ratio * 100, note)
+        _logger.info("   loss 权重(%s): hm=%.3f reg=%.3f cls=%.3f | EMA: hm=%.4f "
+                     "reg=%.4f cls=%.4f",
+                     w_mode, w_now[0], w_now[1], w_now[2],
+                     self._loss_ema.get("hm", float("nan")),
+                     self._loss_ema.get("reg", float("nan")),
+                     self._loss_ema.get("cls", float("nan")))
 
       if bad_epochs >= self.early_stopping_patience:
-        _logger.info("Early stopping at epoch %d：%s 已连续 %d 轮未下降",
-                     epoch + 1, metric_name, bad_epochs)
+        msg = (f"Early stopping at epoch {epoch + 1}：{metric_name} "
+               f"已连续 {bad_epochs} 轮未下降")
+        if display.enabled:
+          display.console.log(f"[red]{msg}[/]")
+        else:
+          _logger.info(msg)
         epochs_run = epoch + 1
         break
 
     # 保存「最好的一轮」而不是最后一轮：早停时最后一轮往往已经抖坏了
+    display.close()
     model.load_state_dict(best_state)
     # 连结构元信息一起存：推理端据此选对 dropout / num_classes，
     # 避免“训练时不带 Dropout2d、推理时带了”导致的键名错位
@@ -404,6 +481,7 @@ class Trainer:
     # 在权重旁边写一份同名 json：这次训练用的超参 + 额外的配置快照
     self._save_ckpt_meta(best_metric, metric_name, epochs_run)
     self._save_records()
+    display.print_summary(extra=f"权重已保存: {self.ckpt_path}")
     return best_metric
 
   def _save_ckpt_meta(self, best_metric: float, metric_name: str,

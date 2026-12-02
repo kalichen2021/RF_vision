@@ -90,6 +90,21 @@ def test_init_loads_state_dict(tmp_path) -> None:
     assert torch.equal(a.cpu(), b.cpu()), "权重没有被正确加载"
 
 
+def test_init_loads_legacy_checkpoint_without_loss_logvar(tmp_path) -> None:
+  """旧权重没有 loss_log_var（不确定性加权参数）：推理端应兼容加载。"""
+  src = CenterNetDigit(num_classes=10)
+  state = {k: v for k, v in src.state_dict().items()
+           if not k.startswith("loss_log_var")}
+  ckpt = tmp_path / "legacy_noll.pt"
+  torch.save({"state_dict": state, "num_classes": 10,
+              "dropout": 0.0, "feat_stride": src.feat_stride}, ckpt)
+
+  inf = Inferer(CenterNetDigit(num_classes=10), ckpt, device="cpu")
+
+  assert not inf.model.training
+  assert torch.equal(inf.model.loss_log_var.detach(), torch.zeros(3))
+
+
 def test_init_loads_legacy_checkpoint_without_dropout(tmp_path) -> None:
   """旧权重（head 里没有 Dropout2d）应能自动剥掉 Dropout 后加载"""
   legacy = CenterNetDigit(num_classes=10)          # dropout=0，对应旧结构
