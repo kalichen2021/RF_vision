@@ -31,7 +31,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from configs.camera_cfg import CameraConfig as ccfg
-from configs.hardware_cfg import Device as device
+from configs.hardware_cfg import DEVICE as device
 from configs.log import LogConfig
 from configs.path import PathConfig
 from configs.realtime_cfg import RealtimeConfig as rtcfg

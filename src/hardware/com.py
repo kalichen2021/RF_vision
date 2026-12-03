@@ -102,13 +102,20 @@ class Gimbal:
                            timeout=timeout, on_tick=on_tick)
     return ack_y, ack_p
 
-  def scan_all(self, scan_config):
+  def scan_all(self, scan_config, on_step=None):
     """按扫描范围依次转四个角。返回四步的结果列表（失败项为 None）。
 
     scan_config 可带：
       'mode' : 'nearest'（默认）/ 'farthest'
       'gap'  : 每步停稳后再等多久（秒，默认 0.1）
+      'timeout' : 单步移动的最长等待时间（秒，默认 10）；横扫 120° 这类
+                  长距离在低速下很容易超过 10 s，按需放大
     每步之后会等“两轴位置连续不变”才发下一步，保证严格串行、不会一起动。
+
+    on_step: 可选回调 `on_step(axis, angle, done)`。每步开始前以
+      `done=False` 调用（此时该轴在动，角度不可信），停稳后以 `done=True`
+      调用（`axis='pitch'` 时可据此知道当前俯仰角）。巡检端用它把检测样本
+      和当时的 pitch 对应起来。
 
     扫描速度直接用 `set_speed(rpm=...)` 调（速度模式下调 RPM 即可）。
     """
@@ -116,6 +123,7 @@ class Gimbal:
     pitch_range = scan_config['pitch_range']
     mode = scan_config.get('mode', 'nearest')
     gap = scan_config.get('gap', 0.1)
+    timeout = scan_config.get('timeout', 10.0)
 
     steps = [
         ('yaw', yaw_range[0]),
@@ -127,8 +135,13 @@ class Gimbal:
 
     results = []
     for axis, angle in steps:
-      results.append(self._move(axis, angle, mode=mode))
-      if not wait_still():
+      if on_step is not None:
+        on_step(axis, angle, False)      # 该轴开始动，角度暂不可信
+      results.append(self._move(axis, angle, mode=mode, timeout=timeout))
+      still = wait_still(timeout=max(5.0, timeout))
+      if on_step is not None:
+        on_step(axis, angle, still)      # still=False 时角度仍不可信
+      if not still:
         print('!! 等待两轴停稳超时，后面的步骤已跳过')
         break
       time.sleep(gap)
@@ -149,18 +162,18 @@ class Gimbal:
 
     if to_zero_point:
       # 直接下发内部 0°：不加偏移，正好是驱动器零点
-      yaw_done = move('yaw', 0, mode=mode)
-      wait_still()
       pitch_done = move('pitch', 0, mode=mode)
       wait_still()
-    else:
-      yaw_done = self._move('yaw', 0, mode=mode)
+      yaw_done = move('yaw', 0, mode=mode)
       wait_still()
+    else:
       pitch_done = self._move('pitch', 0, mode=mode)
+      wait_still()
+      yaw_done = self._move('yaw', 0, mode=mode)
       wait_still()
 
     self._zeroed = True
-    return yaw_done, pitch_done
+    return pitch_done, yaw_done
 
   def teach_zero(self, seconds=10, store=True, yaw_min=None, pitch_min=None):
     """交互式设定 0 点（半自动标定）。
@@ -294,8 +307,9 @@ if __name__ == '__main__':
   gimbal = Gimbal(PORT, BAUD, yaw_min=-70, pitch_min=-55)
   # gimbal.teach_zero(seconds=10, store=True, yaw_min=-70, pitch_min=-20)
   # gimbal.adjust_posi(-70, -20)
-  gimbal.set_speed(rpm=10,acc=0)
+  gimbal.set_speed(rpm=20,acc=0)
   gimbal.backhome(to_zero_point=False)
+  print("开始扫描：yaw -70~+70，pitch -8~+8")
   gimbal.set_speed(rpm=3,acc=1)
   gimbal.scan_all({
       "yaw_range": (-70, 70),

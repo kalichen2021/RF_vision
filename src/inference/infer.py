@@ -92,6 +92,33 @@ def _strip_head_dropout(model: "torch.nn.Module") -> bool:
   return changed
 
 
+def _rebuild_model(model: "torch.nn.Module", *, dropout: float | None,
+                   feat_stride: int | None) -> "torch.nn.Module | None":
+  """按权重里的结构元信息重建同类型模型（用于结构参数不一致时的自动对齐）
+
+  推理只需要权重能对上键名，网络本身的尺寸是自适应的，所以直接按
+  checkpoint 的 `dropout` / `feat_stride` 重建一份模型即可，不需要用户改配置。
+
+  Args:
+      model: 原模型实例（只用来取类名、`num_classes`）。
+      dropout: 权重训练时的 dropout 概率；None 表示沿用当前模型的值。
+      feat_stride: 权重训练时的 feat_stride；None 表示沿用当前模型的值。
+
+  Returns:
+      重建后的模型；模型类签名不兼容（无法重建）时返回 None。
+  """
+  try:
+    return type(model)(
+        num_classes=int(getattr(model, "num_classes", 10)),
+        dropout=float(getattr(model, "dropout_p", 0.0)
+                      if dropout is None else dropout),
+        feat_stride=int(getattr(model, "feat_stride", 8)
+                        if feat_stride is None else feat_stride),
+    )
+  except Exception:            # 自定义子类签名不同：交回调用方的旧逻辑处理
+    return None
+
+
 class Inferer:
   """CenterNet 数字检测推理器。
 
@@ -125,8 +152,9 @@ class Inferer:
       2. 裸 `state_dict`（旧版权重，没有结构元信息）
       3. 整个 `nn.Module`
 
-    元信息里的 dropout 会与传入的模型比对：不一致且权重不带 Dropout 时
-    自动摘掉 head 里的 Dropout（eval 下等价），否则直接报错提示传对参数。
+    元信息里的 `dropout` / `feat_stride` 会与传入的模型比对：不一致时
+    **自动按权重重建模型**（只打 warning，不中断推理）。只有模型类无法
+    按相同签名重建、或结构代差无法兼容时才会报错。
     """
     try:
       state = torch.load(ckpt_path, map_location="cpu", weights_only=True)
@@ -141,30 +169,45 @@ class Inferer:
       meta = {k: v for k, v in state.items() if k != "state_dict"}
       state = state["state_dict"]
 
-    # 用 checkpoint 自带的结构信息校验 / 对齐 dropout
+    # 用 checkpoint 自带的结构信息自动对齐 dropout / feat_stride：
+    # 不一致时按权重里的元信息重建模型，只打 warning，不再中断推理
     ckpt_dropout = meta.get("dropout")
     model_dropout = getattr(model, "dropout_p", None)
     ckpt_stride = meta.get("feat_stride")
     model_stride = getattr(model, "feat_stride", None)
-    if (ckpt_stride is not None and model_stride is not None
-            and int(ckpt_stride) != int(model_stride)):
-      raise ValueError(
-          f"权重是按 feat_stride={ckpt_stride} 训练的，但当前模型是 "
-          f"feat_stride={model_stride}；请用 CenterNetDigit("
-          f"feat_stride={ckpt_stride}) 构造，或重新训练")
-    # 结构代差：带 neck（stride 4）的新模型无法加载 stride 8 的旧权重
     ckpt_keys = set(state.keys())
-    model_keys = set(model.state_dict().keys())
-    if (any(k.startswith("neck.") for k in model_keys)
-            and not any(k.startswith("neck.") for k in ckpt_keys)):
-      raise ValueError(
-          "这份权重是 stride 8 的旧结构（没有 neck），而当前模型是 stride 4。\n"
-          "  想继续用它：CenterNetDigit(..., feat_stride=8)\n"
-          "  想用新结构：重新训练一次即可（旧权重不兼容）")
-    if ckpt_dropout is not None and model_dropout is not None \
-            and float(ckpt_dropout) != float(model_dropout):
-      if float(ckpt_dropout) == 0.0 and _strip_head_dropout(model):
-        _logger.info("权重是用 dropout=0 训练的，已移除 head 中的 Dropout 后加载")
+    # 老权重没有 feat_stride 元信息：按有没有 neck 参数反推（4 = 有 / 8 = 无）
+    if ckpt_stride is None:
+      ckpt_stride = 4 if any(k.startswith("neck.") for k in ckpt_keys) else 8
+
+    diffs: list[str] = []
+    if (ckpt_dropout is not None and model_dropout is not None
+            and float(ckpt_dropout) != float(model_dropout)):
+      diffs.append(f"dropout（权重={ckpt_dropout} / 模型={model_dropout}）")
+    if model_stride is not None and int(ckpt_stride) != int(model_stride):
+      diffs.append(f"feat_stride（权重={ckpt_stride} / 模型={model_stride}）")
+
+    if diffs:
+      rebuilt = _rebuild_model(model, dropout=ckpt_dropout,
+                               feat_stride=ckpt_stride)
+      if rebuilt is not None:
+        model = rebuilt
+        _logger.warning("%s 与权重不一致，已自动按权重重建模型后加载",
+                        "；".join(diffs))
+      elif model_stride is not None \
+              and int(ckpt_stride) != int(model_stride):
+        # 结构代差（有没有 neck）无法靠摘层兼容，重建又失败才报错
+        raise ValueError(
+            f"权重是按 feat_stride={ckpt_stride} 训练的，但当前模型是 "
+            f"feat_stride={model_stride}，且无法自动重建模型；"
+            f"请用 CenterNetDigit(feat_stride={ckpt_stride}) 构造，或重新训练")
+      elif float(ckpt_dropout) == 0.0 and _strip_head_dropout(model):
+        _logger.warning("权重是用 dropout=0 训练的，已移除 head 中的 Dropout 后加载")
+      elif float(ckpt_dropout) > 0.0:
+        # 两侧都带 Dropout2d：eval 下是恒等映射，概率不同不影响推理结果
+        model.dropout_p = float(ckpt_dropout)
+        _logger.warning("%s 与权重不一致，Dropout 在 eval 下不影响推理，"
+                        "已直接按当前结构加载", "；".join(diffs))
       else:
         raise ValueError(
             f"权重是用 dropout={ckpt_dropout} 训练的，但传入的模型是 "

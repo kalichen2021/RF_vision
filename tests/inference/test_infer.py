@@ -142,15 +142,36 @@ def test_init_uses_checkpoint_metadata(tmp_path) -> None:
   assert any(isinstance(m, torch.nn.Dropout2d) for m in inf.model.hm_head)
 
 
-def test_init_dropout_mismatch_raises(tmp_path) -> None:
-  """dropout 不一致又没法自动修正时，要报得清楚"""
+def test_init_dropout_mismatch_rebuilds(tmp_path) -> None:
+  """dropout 不一致：不报错，自动按权重重建模型并加载成功"""
   src = CenterNetDigit(num_classes=10, dropout=0.3)
   ckpt = tmp_path / "meta.pt"
   torch.save({"state_dict": src.state_dict(),
               "num_classes": 10, "dropout": 0.3}, ckpt)
 
-  with pytest.raises(ValueError, match="dropout=0.3"):
-    Inferer(CenterNetDigit(num_classes=10), ckpt, device="cpu")
+  inf = Inferer(CenterNetDigit(num_classes=10), ckpt, device="cpu")
+
+  assert inf.model.dropout_p == pytest.approx(0.3)
+  assert any(isinstance(m, torch.nn.Dropout2d) for m in inf.model.hm_head)
+  for a, b in zip(src.state_dict().values(), inf.model.state_dict().values()):
+    assert torch.equal(a.cpu(), b.cpu()), "权重没有被正确加载"
+
+
+def test_init_feat_stride_mismatch_rebuilds(tmp_path) -> None:
+  """feat_stride 不一致：不报错，自动按权重重建（stride 8 的结构没有 neck 参数）"""
+  src = CenterNetDigit(num_classes=10, feat_stride=8)
+  ckpt = tmp_path / "stride8.pt"
+  torch.save({"state_dict": src.state_dict(),
+              "num_classes": 10, "dropout": 0.0,
+              "feat_stride": 8}, ckpt)
+
+  inf = Inferer(CenterNetDigit(num_classes=10, feat_stride=4), ckpt,
+                device="cpu")
+
+  assert inf.model.feat_stride == 8
+  assert not any(k.startswith("neck.") for k in inf.model.state_dict())
+  for a, b in zip(src.state_dict().values(), inf.model.state_dict().values()):
+    assert torch.equal(a.cpu(), b.cpu()), "权重没有被正确加载"
 
 
 def test_load_image_makes_three_channels(tmp_path) -> None:
