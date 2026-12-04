@@ -159,6 +159,12 @@ class CameraDetector:
       cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
     if height:
       cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
+    # 缓冲只留 1 帧：否则 read() 会拿到队列里的旧帧，凭空多出一截延迟
+    # （对跟踪影响很大：延迟大 -> 临界增益低 -> 增益高了振荡、低了不跟手）。
+    try:
+      cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    except Exception:
+      pass
     return cap
 
   @property

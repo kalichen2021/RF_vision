@@ -30,6 +30,8 @@
     python src/cli/main.py
 """
 
+# TODO: A -> B 注意目标重摆放
+
 import argparse
 import sys
 import threading
@@ -97,7 +99,7 @@ LOCK_CENTER_HOLD = 1.0      # 「有效居中」要求的连续时长（s）
 LOCK_CENTER_TOL = 0.02      # 居中容差（归一化，0.02 ≈ 画面中心 ±2%，矢量基本归零）
 LOCK_MISS_MAX = 3           # 连续漏检多少帧才判定目标真正丢失（偶发漏检不判丢失）
 LOCK_MIN_SCORE = 0.4       # 低于该分数的检出直接丢弃
-LOCK_DETECT_THR = 0.4     # B 识别阈值：低于 A 巡检的 0.6，确保闭环能持续检测到目标
+LOCK_DETECT_THR = 0.45     # B 识别阈值：低于 A 巡检的 0.6，确保闭环能持续检测到目标
 # 画面视场角（度）：把「像素偏差」换算成云台角度；实测标定后改
 # configs/camera_cfg.py::FOV_DEG 即可
 LOCK_FOV_DEG = ccfg.FOV_DEG
@@ -130,13 +132,18 @@ LOCK_SIGN_FLIP_MIN_STEP = 0.3  # 单步小于该角度（度）时不做方向�
 TRACK_FOV_DEG = ccfg.FOV_DEG
 TRACK_YAW_SIGN = -1         # 与 B 一致（现场已确认方向）
 TRACK_PITCH_SIGN = +1       # 与 B 一致
-TRACK_GAIN = 0.2            # 比例增益（<1 更稳）
-TRACK_MAX_STEP = 3.0        # yaw 单帧最大步进（度）
-TRACK_PITCH_MAX_STEP = 1.5  # pitch 单帧最大步进（度）
-TRACK_DEADBAND = 0.04       # 死区（归一化）：矢量小于它就不动，避免静止目标来回晃
+LOCK_TRAKEING_THR = 0.55    # C 跟随阈值
+TRACK_GAIN = 0.3             # 反馈增益
+TRACK_MAX_STEP = 4.1        # yaw 单帧最大步进（度）
+TRACK_PITCH_MAX_STEP = 2  # pitch 单帧最大步进（度）
+# 死区要小：低通已把噪声抹平，死区只用来挡残余噪声。太大（比如 0.05=2.75°）
+# 会让误差在 2.75° 内就不动，增益/步进再大也没用，表现为“不跟手、居中差一截”。
+TRACK_DEADBAND = 0.008      # 死区（归一化，0.015≈0.8°）
 TRACK_MISS_MAX = 5          # 连续漏检多少帧才停止跟随（预测期间仍跟随）
-TRACK_LATENCY = 0.15        # 延迟补偿（秒）：相机+推理+电机响应总延迟
-TRACK_RPM = 8               # 跟踪转速（慢一点，防过冲）
+TRACK_LATENCY = 0.1         # 延迟补偿（秒）
+TRACK_COMP_MAX = 0.03       # 延迟补偿量上限（归一化，≈1.65°），防目标急停时过冲
+TRACK_LPF = 0.5             # 目标中心低通平滑系数（越大越平滑、越不超前）
+TRACK_RPM = 15              # 跟踪转速（更快响应，快速目标才跟得上）
 TRACK_TEST = False          # 测试开关：True 时 HUD 额外显示误差/速度/步进，便于调参
 
 # ---------------- X 手动预览参数 ----------------
@@ -373,6 +380,10 @@ def close_preview(detector, note: str = "") -> None:
   except cv2.error:
     pass
   _PREVIEW_ANNOUNCED = False
+  # 窗口销毁后滑条也一起没了：清掉“已建滑条”标志，下次建窗才会重新创建。
+  # 否则再次进入 B/C 时阈值滑条会消失（用户报告的问题）。
+  detector._thr_trackbar = False
+  detector._track_trackbars = False
   if note:
     print(note)
 
@@ -931,22 +942,22 @@ _FALLBACK_NOTE_T = 0.0
 def _pick_target(pts, digits, scores, target_id: int,
                  min_score: float = LOCK_MIN_SCORE
                  ) -> tuple[float, float, float] | None:
-  """从已有检测结果里挑目标：优先 ID 匹配；画面里只有一个候选时按位置兜底。"""
+  """从检测结果里挑目标：**严格匹配 target_id**。
+
+  C 平台锁定必须只跟指定的数字：摆一个别的数字（比如指定 9、摆 6）时，
+  找不到 9 就返回 None（按漏检处理，卡尔曼预测顶上、连续漏检后停跟），
+  绝不把别的数字当目标跟着走。
+  """
   best: tuple[float, float, float] | None = None
-  fallback: tuple[float, float, float] | None = None
   for pt, digit, score in zip(pts, digits.tolist(), scores.tolist()):
     s = float(score)
     if s < min_score:
       continue
-    cx = float(pt[:, 0].mean())
-    cy = float(pt[:, 1].mean())
     if int(digit) == target_id:
+      cx = float(pt[:, 0].mean())
+      cy = float(pt[:, 1].mean())
       if best is None or s > best[2]:
         best = (cx, cy, s)
-    elif fallback is None or s > fallback[2]:
-      fallback = (cx, cy, s)
-  if best is None and fallback is not None:
-    return fallback
   return best
 
 
@@ -1112,7 +1123,9 @@ class TrackKF:
                   [0.0, 1.0, 0.0, dt],
                   [0.0, 0.0, 1.0, 0.0],
                   [0.0, 0.0, 0.0, 1.0]], np.float64)
-    Q = np.eye(4) * 1e-4
+    # 速度分量给稍大的过程噪声：目标急停/变向时速度能较快收敛，
+    # 但不要过大，否则静止时速度噪声会让延迟补偿把云台推得来回晃。
+    Q = np.diag([1e-5, 1e-5, 3e-4, 3e-4])
     self.x = F @ self.x
     self.P = F @ self.P @ F.T + Q
     self.dt = max(float(dt), 1e-3)
@@ -1128,15 +1141,19 @@ class TrackKF:
     self.P = (np.eye(4) - K @ H) @ self.P
 
   def compensated(self, latency: float) -> tuple[float, float]:
-    """延迟补偿后的位置：p + v * latency。
+    """延迟补偿后的位置：p + v * latency（**补偿量限幅**）。
 
     速度很小时不做补偿：静止目标的检测噪声会让速度估计抖动，
     补偿反而放大误差、导致云台来回晃。
+    目标突然停下时，卡尔曼速度要几帧才归零；这里把补偿量封顶
+    `TRACK_COMP_MAX`，云台不会朝原方向多转一大截、把目标甩出画面。
     """
     vx = float(self.x[2]) if abs(self.x[2]) > 0.05 else 0.0
     vy = float(self.x[3]) if abs(self.x[3]) > 0.06 else 0.0
-    return (float(self.x[0]) + vx * latency,
-            float(self.x[1]) + vy * latency)
+    dvx = max(-TRACK_COMP_MAX, min(TRACK_COMP_MAX, vx * latency))
+    dvy = max(-TRACK_COMP_MAX, min(TRACK_COMP_MAX, vy * latency))
+    return (float(self.x[0]) + dvx,
+            float(self.x[1]) + dvy)
 
 
 def center_target(gimbal: Gimbal, detector, target_id: int,
@@ -1413,8 +1430,11 @@ def run_locked_mode(gimbal: Gimbal, detector) -> None:
   锁定后预览窗口**保持打开**：等待输入期间会持续刷新窗口（不会未响应）。
   """
   print("[B] 指定锁定：数字=对准记录位置并视觉居中，R=回零，直接回车返回菜单")
-  # B 闭环需要持续检测到目标：用比 A 巡检(0.6)更低的识别阈值，否则目标分数
-  # 略低时 detect 直接不输出，闭环会误判“目标丢失”并反复退回。
+  # 每次进入 B 都重置窗口状态：上次退出时窗口已销毁、滑条已清掉，
+  # 这里重新打开并重建阈值滑条（否则第二次进 B 滑条会消失）。
+  detector.show = True
+  global _PREVIEW_ANNOUNCED
+  _PREVIEW_ANNOUNCED = False
   saved_thr = float(detector.thr)
   detector.thr = LOCK_DETECT_THR
   try:
@@ -1465,7 +1485,7 @@ def run_tracking_mode(gimbal: Gimbal, detector) -> None:
   _PREVIEW_ANNOUNCED = False
 
   saved_thr = float(detector.thr)
-  detector.thr = LOCK_DETECT_THR
+  detector.thr = LOCK_TRAKEING_THR
 
   yaw = gimbal.read_angle('yaw')
   pitch = gimbal.read_angle('pitch')
@@ -1496,7 +1516,9 @@ def run_tracking_mode(gimbal: Gimbal, detector) -> None:
 
   kf: TrackKF | None = None
   miss = 0
-  in_dead = False            # 是否处于「已居中」滞回死区（静止时不反复下发）
+  in_dead = False            # 保留（旧滞回死区变量，现由低通+死区替代）
+  sx = sy = 0.5              # 低通平滑后的目标中心（不预测、不超前）
+  cx_hist: list[float] = []  # 最近几帧观测 cx（目标静止检测用）
   last_t = time.time()
   shown = False
   print(f"[C] 平台锁定：跟踪数字 {target_id}，q/ESC 退出"
@@ -1519,7 +1541,9 @@ def run_tracking_mode(gimbal: Gimbal, detector) -> None:
 
       vis = detector.draw(model_img, (pts, digits, scores))
       _draw_offset_vectors(vis, (pts, digits, scores))
-      _draw_low_conf(vis, detector, model_img)
+      # 注意：C 跟踪**不做** _draw_low_conf 的额外低阈值推理——那次前向
+      # 要几十 ms，会明显拉高控制延迟（帧率低→延迟大→临界增益很低，
+      # 增益高了就震、低了就不跟手）。跟踪只要主推理就够。
 
       now = time.time()
       dt = min(max(now - last_t, 0.0), 0.2)
@@ -1542,46 +1566,61 @@ def run_tracking_mode(gimbal: Gimbal, detector) -> None:
         miss = 0
         if kf is None:
           kf = TrackKF(cx, cy, dt)
+          sx, sy = cx, cy
         else:
           kf.predict(dt)
           kf.update(cx, cy)
+          # 低通平滑：**只平滑、不预测**。目标停下时低通值只会停在原地，
+          # 不会像匀速模型那样继续往前飞——从结构上杜绝“结尾猛冲”。
+          sx = TRACK_LPF * sx + (1.0 - TRACK_LPF) * cx
+          sy = TRACK_LPF * sy + (1.0 - TRACK_LPF) * cy
         _draw_track_box(vis, cx, cy)
+        cx_hist.append(float(cx))
+        if len(cx_hist) > 4:
+          cx_hist.pop(0)
       else:
         miss += 1
         if kf is not None:
           kf.predict(dt)
           if miss <= TRACK_MISS_MAX:
-            pcx, pcy = kf.compensated(0.0)
-            _draw_track_box(vis, pcx, pcy, predicted=True)
+            _draw_track_box(vis, sx, sy, predicted=True)
+
+      # 目标静止检测：看最近 4 帧观测 cx 是否**单调**变化。
+      # 单调 = 在移动（哪怕很慢）；没有方向 = 噪声 = 已经停下。
+      # 停在原地时必须冻结 goto，否则“指令角”会继续向前累加，云台就
+      # 朝那个虚高的指令角冲出去（你看到的「末尾加速冲出去」）。
+      moving = True
+      if len(cx_hist) >= 4:
+        diffs = [cx_hist[i + 1] - cx_hist[i]
+                 for i in range(len(cx_hist) - 1)]
+        same_dir = all(d > 0 for d in diffs) or all(d < 0 for d in diffs)
+        span = abs(cx_hist[-1] - cx_hist[0])
+        moving = bool(same_dir and span > 0.01)
 
       ex = ey = 0.0
       step_yaw = step_pitch = 0.0
       if kf is not None and miss <= TRACK_MISS_MAX:
-        acx, acy = kf.compensated(latency)
-        ex = acx - 0.5
-        ey = acy - 0.5
-
-        # 滞回死区：进死区用更严的 0.75 倍阈值，出死区用原阈值。
-        # 静止目标的检测噪声会在边界上来回触发 -> 云台做 sin 型摆动；
-        # 滞回让它一旦居中就「粘」在死区里，不再反复下发微调。
-        if in_dead:
-          if abs(ex) > deadband or abs(ey) > deadband:
-            in_dead = False                 # 目标真的偏了，恢复跟踪
-          else:
-            ex = ey = 0.0                   # 还在死区：冻结，不下发
-        elif abs(ex) <= deadband * 0.75 and abs(ey) <= deadband * 0.75:
-          in_dead = True
-          kf.x[2] = 0.0                     # 进死区清速度：避免噪声速度
-          kf.x[3] = 0.0                     # 让延迟补偿把误差又推出死区
-          ex = ey = 0.0
-
-        if not in_dead and (abs(ex) > deadband or abs(ey) > deadband):
+        # 用低通平滑后的位置算误差（无预瞄、无预测超前）
+        ex = sx - 0.5
+        ey = sy - 0.5
+        if not moving:
+          ex = ey = 0.0                 # 目标停了：冻结，不再下发
+        elif abs(ex) > deadband or abs(ey) > deadband:
           dyaw = ex * TRACK_FOV_DEG * TRACK_YAW_SIGN
           dpitch = -ey * TRACK_FOV_DEG * TRACK_PITCH_SIGN
+          # 关键：以云台**实测**角度为基准做比例定位，而不是自己累加的虚拟角。
+          # 之前 `yaw += step` 等价于积分器，在「相机+推理+电机」的固定延迟下
+          # 形成负阻尼——越矫正越过头、震荡越来越大。比例定位不累积，
+          # 从根上消除发散，也不会在目标停下后继续累加把镜头带走。
+          cur_yaw = gimbal.read_angle('yaw')
+          cur_pitch = gimbal.read_angle('pitch')
+          base_yaw = float(cur_yaw) if cur_yaw is not None else float(yaw)
+          base_pitch = (float(cur_pitch) if cur_pitch is not None
+                        else float(pitch))
           step_yaw = _clip(dyaw * gain, max_step)
           step_pitch = _clip(dpitch * gain, max_step * 0.5)
-          new_yaw = _yaw_clamp(yaw + step_yaw)
-          new_pitch = _clamp_range(pitch + step_pitch, hcfg.PITCH_RANGE)
+          new_yaw = _yaw_clamp(base_yaw + step_yaw)
+          new_pitch = _clamp_range(base_pitch + step_pitch, hcfg.PITCH_RANGE)
           yaw, pitch = new_yaw, new_pitch
           try:
             gimbal.goto(yaw=yaw, pitch=pitch, wait=False)
