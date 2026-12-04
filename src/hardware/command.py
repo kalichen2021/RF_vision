@@ -23,6 +23,24 @@ CMD_SET_MODE = 0x14         # 设置运动方式：0=位置 1=速度（默认）
 MOVE_MODE_POSITION = 0
 MOVE_MODE_VELOCITY = 1
 
+_quiet = False
+
+
+def set_quiet(on: bool = True) -> None:
+  """打开后不再打印 TX / ACK / 逐帧到位细节（CLI 用 rich 状态行代替）。"""
+  global _quiet
+  _quiet = bool(on)
+
+
+def is_quiet() -> bool:
+  return _quiet
+
+
+def _log(*args, **kwargs) -> None:
+  """受静默开关控制的 print。"""
+  if not _quiet:
+    print(*args, **kwargs)
+
 
 STATUS = {
     0x00: 'OK',
@@ -91,7 +109,7 @@ def open_port(port, baud):
   ser = serial.Serial(port, baud, timeout=0.2)
   time.sleep(0.2)
   ser.reset_input_buffer()
-  print(f'已打开 {port} @ {baud}')
+  _log(f'已打开 {port} @ {baud}')
   return ser
 
 
@@ -135,6 +153,8 @@ def parse_all(buf: bytearray):
 
 
 def describe(frames):
+  if _quiet:
+    return
   for cmd, seq, data in frames:
     status = data[0] if data else None
     name = STATUS.get(status, f'0x{status:02X}' if status is not None else '-')
@@ -150,7 +170,7 @@ def send(frame: bytes, timeout=0.5, verbose=True):
     raise RuntimeError('请先 open_port()')
   ser.write(frame)
   ser.flush()
-  if verbose:
+  if verbose and not _quiet:
     print('TX:', hexs(frame))
 
   buf = bytearray()
@@ -223,10 +243,12 @@ def read_pos(axis: str):
   return None
 
 
-def wait_still(axes=('yaw', 'pitch'), stable=2, timeout=5.0, poll=0.03):
+def wait_still(axes=('yaw', 'pitch'), stable=2, timeout=5.0, poll=0.03,
+               on_tick=None):
   """等到指定轴的位置连续 stable 次不再变化（默认两轴都真正停稳）。
 
   用于串行扫描：保证上一步完全停下再发下一步，避免两轴看起来“一起动”。
+  on_tick: 等待期间周期性回调（主线程刷预览，避免窗口未响应）。
   返回 True=已停稳，False=超时（此时不建议继续发命令）。
   """
   prev = {}
@@ -235,6 +257,11 @@ def wait_still(axes=('yaw', 'pitch'), stable=2, timeout=5.0, poll=0.03):
   t0 = time.time()
 
   while time.time() - t0 < timeout:
+    if on_tick is not None:
+      try:
+        on_tick()
+      except Exception:      # noqa: BLE001
+        pass
     got_any = False
     for a in axes:
       cur = read_pos(a)
@@ -249,7 +276,7 @@ def wait_still(axes=('yaw', 'pitch'), stable=2, timeout=5.0, poll=0.03):
     # 连续读不到位置（总线/固件忙）时立即退出，避免把固件主循环堵死
     fails = 0 if got_any else fails + 1
     if fails >= 5:
-      print('   !! 连续多次读不到位置，停止等待（检查 CAN / 重新上电）')
+      _log('   !! 连续多次读不到位置，停止等待（检查 CAN / 重新上电）')
       return False
 
     if all(same[a] >= stable for a in axes):
@@ -271,7 +298,7 @@ def set_speed(rpm=None, acc=None):
   ⚠ 速度调很慢后，move() 的 timeout 也要相应加大。
   """
   if rpm is None and acc is None:
-    print('!! 至少给 rpm 或 acc 之一')
+    _log('!! 至少给 rpm 或 acc 之一')
     return None
 
   if rpm is None:
@@ -292,9 +319,9 @@ def set_speed(rpm=None, acc=None):
   ack = send(build_frame(CMD_SET_MOTION, data))
   if ack:
     describe(ack)
-    print(f'   速度已设为 {text}' + ('' if acc is None else f', acc={a}'))
+    _log(f'   速度已设为 {text}' + ('' if acc is None else f', acc={a}'))
   else:
-    print('!! 设置速度命令没收到应答')
+    _log('!! 设置速度命令没收到应答')
   return ack
 
 
@@ -311,9 +338,9 @@ def set_move_mode(mode='velocity'):
   ack = send(build_frame(CMD_SET_MODE, bytes([m])))
   if ack:
     describe(ack)
-    print(f"   运动方式: {'位置模式' if m == MOVE_MODE_POSITION else '速度模式(默认)'}")
+    _log(f"   运动方式: {'位置模式' if m == MOVE_MODE_POSITION else '速度模式(默认)'}")
   else:
-    print('!! 设置运动方式命令没收到应答')
+    _log('!! 设置运动方式命令没收到应答')
   return ack
 
 
@@ -380,13 +407,15 @@ def check_can(axis='yaw'):
 
 
 def move(axis: str, deg: float, mode='nearest', wait=True, timeout=10.0, poll=0.02,
-         settle=0.05, on_tick=None):
+         settle=0.05, on_tick=None, tol=0):
   """axis: 'yaw' / 'pitch'，deg: 0~360 度
 
   mode: 'nearest'（就近，最短角度） / 'farthest'（就远，反方向绕一整圈）
   wait=True 时本函数会阻塞，直到驱动器真的到了目标位置。
   settle: 判定到位后再确认位置稳定的时间（秒），避免上一轴还没停稳就发下一轴。
   on_tick: 可选回调，每次轮询时调用一次（用于移动期间刷新预览/处理事件）。
+  tol: 到位容差（脉冲）。>0 时“接近目标且位置稳定”也算到位，并在容差内
+       主动 stop()——固件在目标附近经常 ±15 脉冲来回蹭，否则会一直等到超时。
 
   返回: 动作命令的 ACK 列表（send() 的结果），失败返回 None。
   """
@@ -395,7 +424,7 @@ def move(axis: str, deg: float, mode='nearest', wait=True, timeout=10.0, poll=0.
   frame = build_frame(cmd, angle_to_data(deg) + bytes([m]))
   ack = send(frame)
   if not ack:
-    print('!! 没收到应答：检查接线 / 波特率 / STM32 是否在跑协议模式')
+    _log('!! 没收到应答：检查接线 / 波特率 / STM32 是否在跑协议模式')
     return None
   describe(ack)
 
@@ -413,6 +442,8 @@ def move(axis: str, deg: float, mode='nearest', wait=True, timeout=10.0, poll=0.
   shown = None
   still_cpos = None          # 到位后用于确认位置不再变化
   bad = 0                    # 连续无应答计数
+  best_abs_err = None        # 反馈不收敛看门狗：历史最小 |err|
+  improve_t = 0.0            # 上次 |err| 改善的时刻
   while time.time() - t0 < timeout:
     if on_tick is not None:
       try:
@@ -422,48 +453,74 @@ def move(axis: str, deg: float, mode='nearest', wait=True, timeout=10.0, poll=0.
     res = query_arrived(axis)
 
     if res == 'unsupported':
-      print('!! 固件不支持到位查询(0x09)，请先更新 RF_hardware 固件；本次不再等待')
+      _log('!! 固件不支持到位查询(0x09)，请先更新 RF_hardware 固件；本次不再等待')
       return ack
     if res is None:
       bad += 1
       if bad >= 10:
-        print(f'   !! {axis} 连续 {bad} 次没应答，停止轮询（固件/CAN 可能卡住）')
+        _log(f'   !! {axis} 连续 {bad} 次没应答，停止轮询（固件/CAN 可能卡住）')
         return ack
       time.sleep(poll)
       continue
     bad = 0
     if isinstance(res, tuple) and res[0] == 'err':
       if first:
-        print(f'   {axis} 到位查询失败: {STATUS.get(res[1], hex(res[1]))}')
+        _log(f'   {axis} 到位查询失败: {STATUS.get(res[1], hex(res[1]))}')
         first = False
       time.sleep(poll)               # ERR_TIMEOUT / ERR_BUSY：下一轮再问
       continue
 
     arrived, err, cpos, ack = res
     last_err = err
+
+    # 反馈不收敛看门狗：位置真实可读，但误差长时间不向 0 靠近，
+    # 说明电机可能在空转/狂转（方向错、CPOS 换算错、账本漂移）。
+    # 连续 2s 没改善就主动急停，绝不让它自己转下去。
+    if cpos is not None and err is not None:
+      ae = abs(err)
+      if best_abs_err is None or ae < best_abs_err - 3:
+        best_abs_err = ae
+        improve_t = time.time()
+      elif ae > 40 and time.time() - improve_t > 2.0:
+        _log(f'!! {axis} 位置误差 {err} 脉冲连续 2s 不收敛，主动急停')
+        stop()
+        return ack
+
     if (arrived, err, cpos) != shown:          # 只在变化时打印，避免刷屏
       ack_text = ''
       if ack:
         pos_st, en_st = ack
         ack_text = (f" pos=0x{pos_st:02X}({DRIVE_STATUS.get(pos_st, '?')})"
                     f" en=0x{en_st:02X}({DRIVE_STATUS.get(en_st, '?')})")
-      print(f'   {axis}: arrived={int(arrived)} err={err} cpos={cpos}{ack_text}')
+      _log(f'   {axis}: arrived={int(arrived)} err={err} cpos={cpos}{ack_text}')
       shown = (arrived, err, cpos)
       first = False
-    if arrived:
-      if cpos is None:
-        print(f'   ! {axis} 没有真实的实时位置回读，本次“到位”是按运动时长估算的')
+    near = bool(tol) and cpos is not None and err is not None and abs(err) <= tol
+    if arrived or near:
+      if arrived and cpos is None:
+        # 固件按运动时长估算到位（CPOS 读不到时的 fallback）：
+        # 估算不可靠，电机可能还在转，先主动急停一次再返回。
+        _log(f'   ! {axis} 没有真实的实时位置回读，固件按运动时长判定到位，主动急停确认')
+        stop()
         return ack
-      if still_cpos != cpos:
-        still_cpos = cpos            # 容差判定后再观察一轮，确认真的停住
+      if cpos is None:
+        # CPOS 无效且固件没判到位：电机可能还在转，绝不能提前撒手
+        time.sleep(poll)
+        continue
+      # arrived 时要求完全停住；容差到位时允许 ±3 脉冲的微抖（否则会一直等超时）
+      limit = 1 if (arrived and not near) else 3
+      if still_cpos is None or abs(cpos - still_cpos) > limit:
+        still_cpos = cpos            # 确认真的停住
         time.sleep(poll)
         continue
       time.sleep(settle)             # 额外稳定时间，保证完全停下
+      if near and not arrived:
+        stop()                       # 容差内但固件未判到位：主动停住，别来回蹭
       return ack
     time.sleep(poll)
 
-  print(f'!! {axis} 等待到位超时（{timeout:.1f}s）'
-        f'，最后状态 err={last_err if last_err is not None else "未知"} 脉冲，自动急停')
+  _log(f'!! {axis} 等待到位超时（{timeout:.1f}s）'
+       f'，最后状态 err={last_err if last_err is not None else "未知"} 脉冲，自动急停')
   stop()
   return ack
 

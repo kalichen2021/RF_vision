@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 
+from configs.camera_cfg import CameraConfig
 from src.utils.file_operation import save_json
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,7 +21,7 @@ STATE_FILE: Path = ROOT / "configs" / "gimbal_state.json"
 # 每层（同一个 pitch）至少要有多少帧检测才参与拟合，避免个别噪声帧带偏
 MIN_LAYER_HITS = 8
 # 只有一层数据时的兜底：按竖直视场角把「像素偏移」换算成角度（度）
-DEFAULT_FOV_V = 45.0
+DEFAULT_FOV_V = CameraConfig.FOV_DEG
 
 
 def estimate_pitch_center(samples,
@@ -85,28 +86,64 @@ def save_pitch_center(pitch: float, path: Path | str | None = None,
   Returns:
       实际写入的文件路径。
   """
-  data = {
-      "pitch_center": float(pitch),
-      "updated_at": datetime.now().isoformat(timespec="seconds"),
-      **meta,
-  }
-  return save_json(data, STATE_FILE if path is None else path)
+  return _write_state({"pitch_center": float(pitch), **meta}, path)
 
 
 def load_pitch_center(default: float | None = None,
                       path: Path | str | None = None) -> float | None:
   """读回上次保存的视中心 pitch；文件不存在或损坏时返回 `default`。"""
-  import json
-
-  try:
-    data = json.loads((STATE_FILE if path is None else Path(path))
-                      .read_text(encoding="utf-8"))
-  except (OSError, ValueError):
-    return default
-  value = data.get("pitch_center")
+  value = _read_state(path).get("pitch_center")
   if value is None:
     return default
   try:
     return float(value)
   except (TypeError, ValueError):
     return default
+
+
+def save_id_poses(poses: dict[int, tuple[float, float]],
+                  path: Path | str | None = None) -> Path:
+  """记录各 ID 的「大概位置」，合并进状态文件（不覆盖已有的 pitch_center）。
+
+  Args:
+      poses: `{digit: (yaw, pitch)}`，现场扫描时看到该 ID 的云台角度（度）。
+      path: 目标文件；None 时写 :data:`STATE_FILE`。
+
+  Returns:
+      实际写入的文件路径。
+  """
+  merged = _read_state(path).get("id_poses") or {}
+  for digit, (yaw, pitch) in poses.items():
+    merged[str(int(digit))] = [round(float(yaw), 1), round(float(pitch), 1)]
+  return _write_state({"id_poses": merged}, path)
+
+
+def load_id_poses(path: Path | str | None = None) -> dict[int, tuple[float, float]]:
+  """读回各 ID 的大概位置 `{digit: (yaw, pitch)}`；没记录过时返回空字典。"""
+  poses: dict[int, tuple[float, float]] = {}
+  for key, value in (_read_state(path).get("id_poses") or {}).items():
+    try:
+      poses[int(key)] = (float(value[0]), float(value[1]))
+    except (TypeError, ValueError, IndexError):
+      continue
+  return poses
+
+
+def _read_state(path: Path | str | None = None) -> dict:
+  """读状态文件；文件不存在 / 损坏时返回空字典。"""
+  import json
+
+  try:
+    data = json.loads((STATE_FILE if path is None else Path(path))
+                      .read_text(encoding="utf-8"))
+  except (OSError, ValueError):
+    return {}
+  return data if isinstance(data, dict) else {}
+
+
+def _write_state(patch: dict, path: Path | str | None = None) -> Path:
+  """把 `patch` 合并进状态文件（保留其他键）后原子写回。"""
+  data = _read_state(path)
+  data.update(patch)
+  data["updated_at"] = datetime.now().isoformat(timespec="seconds")
+  return save_json(data, STATE_FILE if path is None else path)

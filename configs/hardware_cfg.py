@@ -7,11 +7,11 @@ DEVICE = "cuda"
 class HardwareConfig:
   # --------连接---------
   # 串口号
-  SERIAL_PORT: str = "COM5"
+  SERIAL_PORT: str = "COM4"
   # 串口波特率
   SERIAL_BAUDRATE: int = 115200
   
   # ————————控制——————————
   TIME_INTERVAL: float = 0.05  # 控制循环间隔（单位：秒）
-  YAW_RANGE: tuple[float, float] = (-70.0, 70.0)  # 云台偏航角度范围（单位：度）
+  YAW_RANGE: tuple[float, float] = (-40.0, 40.0)  # 云台偏航角度范围（单位：度）
   PITCH_RANGE: tuple[float, float] = (-8.0, 8.0)  # 云台俯仰角度范围（单位：度）
