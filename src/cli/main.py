@@ -140,6 +140,11 @@ TRACK_PITCH_MAX_STEP = 2  # pitch 单帧最大步进（度）
 # 会让误差在 2.75° 内就不动，增益/步进再大也没用，表现为“不跟手、居中差一截”。
 TRACK_DEADBAND = 0.008      # 死区（归一化，0.015≈0.8°）
 TRACK_MISS_MAX = 5          # 连续漏检多少帧才停止跟随（预测期间仍跟随）
+# 目标长期丢失后的处理：从边界消失->朝消失方向追；画面内消失->原地等；超时->回零
+LOST_EDGE_THR = 0.12        # 最后位置离画面边缘这么近就算「从边界消失」
+LOST_SEARCH_STEP = 2.5      # 边界搜索时每帧朝消失方向转多少度
+LOST_SEARCH_TIME = 2.5      # 边界搜索最长时间（s），超时回零等待
+LOST_WAIT_TIME = 3.0        # 画面内消失时原地等待多久（s），超时回零
 TRACK_LATENCY = 0.1         # 延迟补偿（秒）
 TRACK_COMP_MAX = 0.03       # 延迟补偿量上限（归一化，≈1.65°），防目标急停时过冲
 TRACK_LPF = 0.5             # 目标中心低通平滑系数（越大越平滑、越不超前）
@@ -1519,10 +1524,28 @@ def run_tracking_mode(gimbal: Gimbal, detector) -> None:
   in_dead = False            # 保留（旧滞回死区变量，现由低通+死区替代）
   sx = sy = 0.5              # 低通平滑后的目标中心（不预测、不超前）
   cx_hist: list[float] = []  # 最近几帧观测 cx（目标静止检测用）
+  # 目标丢失处理状态：None / 'search'（边界消失→追）/ 'wait'（内消失→等）/ 'home'
+  lost_mode: str | None = None
+  lost_since = 0.0
+  lost_cx = lost_cy = 0.5
+  search_dy = search_dp = 0.0
   last_t = time.time()
   shown = False
   print(f"[C] 平台锁定：跟踪数字 {target_id}，q/ESC 退出"
         f"（若画面暂无目标，请先把云台大致对准再进）")
+
+  def _back_home_wait() -> bool:
+    """回零并停在那等待（阻塞，带异常保护）。"""
+    try:
+      gimbal.set_speed(rpm=LOCK_TRAVEL_RPM, acc=1)
+      gimbal.backhome(to_zero_point=False, tol=LOCK_TRAVEL_TOL,
+                      on_tick=lambda: pump_preview(detector, "[C] 回零等待…"))
+      gimbal.set_speed(rpm=TRACK_RPM, acc=1)
+      return True
+    except Exception as exc:      # noqa: BLE001
+      gimbal.emergency_stop()
+      print(f"!! [C] 回零失败：{exc}")
+      return False
 
   try:
     while True:
@@ -1564,6 +1587,10 @@ def run_tracking_mode(gimbal: Gimbal, detector) -> None:
       if det is not None:
         cx, cy, _score = det
         miss = 0
+        if lost_mode is not None:
+          print("[C] 重新找到目标，恢复跟踪")
+          lost_mode = None
+          cx_hist.clear()
         if kf is None:
           kf = TrackKF(cx, cy, dt)
           sx, sy = cx, cy
@@ -1582,8 +1609,56 @@ def run_tracking_mode(gimbal: Gimbal, detector) -> None:
         miss += 1
         if kf is not None:
           kf.predict(dt)
-          if miss <= TRACK_MISS_MAX:
+        if miss <= TRACK_MISS_MAX:
+          # 短时漏检：按漏检容忍，预测位置顶上，不急着处置
+          if kf is not None:
             _draw_track_box(vis, sx, sy, predicted=True)
+        else:
+          # 长期丢失：先判定「从边界消失」还是「画面内消失」
+          if lost_mode is None:
+            lost_cx, lost_cy = sx, sy
+            lost_since = now
+            edge = (lost_cx < LOST_EDGE_THR or lost_cx > 1.0 - LOST_EDGE_THR
+                    or lost_cy < LOST_EDGE_THR
+                    or lost_cy > 1.0 - LOST_EDGE_THR)
+            if edge:
+              lost_mode = 'search'
+              search_dy = 1.0 if (lost_cx - 0.5) * TRACK_YAW_SIGN > 0 else -1.0
+              search_dp = 1.0 if -(lost_cy - 0.5) * TRACK_PITCH_SIGN > 0 else -1.0
+              print(f"[C] 目标从边界消失（x={lost_cx:.2f} y={lost_cy:.2f}），"
+                    f"朝消失方向搜索…")
+            else:
+              lost_mode = 'wait'
+              print(f"[C] 目标在画面内消失（x={lost_cx:.2f} y={lost_cy:.2f}），"
+                    f"原地等待 {LOST_WAIT_TIME:.0f}s…")
+
+          if lost_mode == 'search':
+            if now - lost_since < LOST_SEARCH_TIME:
+              # 朝目标消失方向加速转动，边转边找
+              new_yaw = _yaw_clamp(yaw + search_dy * LOST_SEARCH_STEP)
+              new_pitch = _clamp_range(
+                  pitch + search_dp * LOST_SEARCH_STEP * 0.6, hcfg.PITCH_RANGE)
+              yaw, pitch = new_yaw, new_pitch
+              try:
+                gimbal.goto(yaw=yaw, pitch=pitch, wait=False)
+              except Exception as exc:    # noqa: BLE001
+                gimbal.emergency_stop()
+                print(f"!! [C] 搜索运动异常，已急停：{exc}")
+                break
+            else:
+              print("[C] 搜索未找到目标，回零等待…")
+              lost_mode = 'home'
+              lost_since = now
+              yaw, pitch = 0.0, 0.0
+              _back_home_wait()
+          elif lost_mode == 'wait':
+            if now - lost_since >= LOST_WAIT_TIME:
+              print("[C] 等待超时，回零…")
+              lost_mode = 'home'
+              lost_since = now
+              yaw, pitch = 0.0, 0.0
+              _back_home_wait()
+          # lost_mode == 'home'：回零后停在那继续等，找到目标会自动恢复
 
       # 目标静止检测：看最近 4 帧观测 cx 是否**单调**变化。
       # 单调 = 在移动（哪怕很慢）；没有方向 = 噪声 = 已经停下。
