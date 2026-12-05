@@ -43,6 +43,8 @@ class Gimbal:
                                                            'pitch': None}
     # 自维护的指令内部角度（度）：用于算最短路径，不读串口（避免旧值/污染 ACK）
     self._pose: dict[str, float | None] = {'yaw': None, 'pitch': None}
+    # 软限位「忽略目标」日志的节流时间戳（每轴每秒最多提示一次，避免刷屏）
+    self._limit_note_t: dict[str, float] = {'yaw': 0.0, 'pitch': 0.0}
     open_port(port, baudrate)
     cmd.set_move_mode(move_mode)
 
@@ -72,10 +74,13 @@ class Gimbal:
     return cmd.set_speed(rpm=rpm, acc=acc)
 
   def set_limits(self, yaw=None, pitch=None):
-    """设置软限位（API 角度闭区间），越界的目标会被拒绝并急停。
+    """设置软限位（API 角度闭区间）。
+
+    略超限位但在 `hcfg.LIMIT_TOL` 容忍带内的目标会夹到边界执行（不越界）；
+    远超限位的目标视为无效（误检 / 错误记录），忽略且不运动。
+    这是防止撞限位 / 撞基座的最后一道软件防线。
 
     例：gimbal.set_limits(yaw=(-70, 70), pitch=(-8, 8))
-    这是防止撞限位 / 撞基座的最后一道软件防线。
     """
     if yaw is not None:
       lo, hi = sorted(yaw)
@@ -91,14 +96,34 @@ class Gimbal:
     except Exception:
       pass
 
-  def _move(self, axis, deg, mode='nearest', **kwargs):
-    """内部用：API 角度 -> 固件内部角度（减去量程最小角），带软限位保护。"""
+  def _move(self, axis, deg, mode='nearest', bypass_limits=False, **kwargs):
+    """内部用：API 角度 -> 固件内部角度（减去量程最小角），带软限位保护。
+
+    软限位外的处理策略：
+      - 超出量程但仍在 `hcfg.LIMIT_TOL` 容忍带内：夹到量程边界执行
+        （尽量朝该方向调整，但不越界）；
+      - 超出容忍带：这个角度不可能是场内有效目标（误检 / 错误记录），
+        忽略该目标（不运动、不急停、不抛异常），仅节流提示。
+    bypass_limits=True 供回驱动器零点等「合法越界」场景使用。
+    """
     lim = self._limits.get(axis)
-    if lim is not None and not (lim[0] <= deg <= lim[1]):
-      print(f'!! {axis} 目标 {deg:+.1f}° 超出安全量程 '
-            f'[{lim[0]:+.1f}°, {lim[1]:+.1f}°]，已急停并拒绝')
-      self.emergency_stop()
-      raise RuntimeError(f'{axis} 目标角度 {deg:+.1f}° 超出安全量程')
+    if lim is not None and not bypass_limits:
+      lo, hi = lim
+      if deg < lo or deg > hi:
+        tol = float(hcfg.LIMIT_TOL)
+        if lo - tol <= deg <= hi + tol:
+          clamped = min(max(deg, lo), hi)
+          print(f'[限位] {axis} 目标 {deg:+.1f}° 略超安全量程 '
+                f'[{lo:+.1f}°, {hi:+.1f}°]，按边界 {clamped:+.1f}° 执行')
+          deg = clamped
+        else:
+          now = time.time()
+          if now - self._limit_note_t.get(axis, 0.0) >= 1.0:
+            self._limit_note_t[axis] = now
+            print(f'!! {axis} 目标 {deg:+.1f}° 远超安全量程 '
+                  f'[{lo:+.1f}°, {hi:+.1f}°]（容忍 ±{tol:.1f}°），'
+                  f'忽略该目标：并非有效目标对象')
+          return None
     internal = deg - self._min[axis]
     self._pose[axis] = internal
     return move(axis, internal, mode=mode, **kwargs)
@@ -202,11 +227,12 @@ class Gimbal:
 
     if to_zero_point:
       # 回到驱动器零点（内部 0° = API 的量程最小角）
+      # 这是「合法越界」：目标就是量程最小角本身，绕过软限位检查
       pitch_done = self._move('pitch', self._min['pitch'], mode=mode,
-                              tol=tol, on_tick=on_tick)
+                              tol=tol, on_tick=on_tick, bypass_limits=True)
       wait_still()
       yaw_done = self._move('yaw', self._min['yaw'], mode=mode,
-                            tol=tol, on_tick=on_tick)
+                            tol=tol, on_tick=on_tick, bypass_limits=True)
       wait_still()
     else:
       pitch_done = self._move('pitch', 0, mode=mode, tol=tol, on_tick=on_tick)

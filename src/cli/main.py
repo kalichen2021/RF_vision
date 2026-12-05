@@ -57,7 +57,7 @@ from src.hardware.state import (estimate_pitch_center, load_id_poses,
 # 与 teach_zero / setup_zero 时写进驱动器的零点一致：
 # API 角度 = 驱动器内部角度 + 量程最小角
 GIMBAL_YAW_MIN = -70.0
-GIMBAL_PITCH_MIN = -55.0
+GIMBAL_PITCH_MIN = -50.0
 
 # ---------------- A 自主巡检参数 ----------------
 SCAN_TIME_LIMIT = 60.0     # s，题目规定的巡检时长（到点冻结清单）
@@ -142,14 +142,35 @@ TRACK_DEADBAND = 0.008      # 死区（归一化，0.015≈0.8°）
 TRACK_MISS_MAX = 5          # 连续漏检多少帧才停止跟随（预测期间仍跟随）
 # 目标长期丢失后的处理：从边界消失->朝消失方向追；画面内消失->原地等；超时->回零
 LOST_EDGE_THR = 0.12        # 最后位置离画面边缘这么近就算「从边界消失」
-LOST_SEARCH_STEP = 2.5      # 边界搜索时每帧朝消失方向转多少度
-LOST_SEARCH_TIME = 2.5      # 边界搜索最长时间（s），超时回零等待
-LOST_WAIT_TIME = 3.0        # 画面内消失时原地等待多久（s），超时回零
+LOST_SEARCH_STEP = 2.5      # 搜索找回时每帧朝当前方向转多少度
+LOST_SEARCH_TIME = 8.0      # 主动搜索找回最长时间（s）；超时才回零等待
+LOST_WAIT_TIME = 2.0        # 画面内消失时先原地等多久（s），等不到再开始搜索
 TRACK_LATENCY = 0.1         # 延迟补偿（秒）
 TRACK_COMP_MAX = 0.03       # 延迟补偿量上限（归一化，≈1.65°），防目标急停时过冲
 TRACK_LPF = 0.5             # 目标中心低通平滑系数（越大越平滑、越不超前）
 TRACK_RPM = 15              # 跟踪转速（更快响应，快速目标才跟得上）
 TRACK_TEST = False          # 测试开关：True 时 HUD 额外显示误差/速度/步进，便于调参
+# D（遮挡重捕获）用 C 环路锁定时的「有效居中」判定：
+# 目标停在死区边缘（偏一点点）是合理状态——容差在 B/C 的基础上再加一个死区，
+# 避免「画面看着已经居中、程序却永远判不中」导致锁定 / 重捕获超时。
+TRACK_CENTER_TOL = LOCK_CENTER_TOL + TRACK_DEADBAND   # 归一化容差
+# 最小修正步长（度）：驱动器启动死区 ≈10 脉冲 ≈1.1°，误差确实超容差时
+# 保证每步至少走这么多，否则「差一点点但电机不动」会死锁。
+TRACK_MIN_STEP = 1.2
+
+# ---------------- D 遮挡重捕获参数 ----------------
+# 题目：先自动锁定目标 → 被完全遮挡 ~2s → 移除遮挡后 8s 内重新完成
+#       「连续 1s 有效居中」；共 3 次；遮挡期间目标可能移动；不得锁定其他 ID。
+# 搜索 / 锁定 / 重捕获全部复用 C 的帧级跟踪环路（_TrackLoop：卡尔曼 + 低通 +
+# 实测角小步进 + 丢失自动搜索），和 C 完全一致；这里只控制各阶段时间窗口。
+D_LOST_FRAMES = 6           # 连续多少帧看不到就判定「被遮挡」
+# 锁定阶段不设时限：连续跟踪直到锁定或用户按 q/ESC 手动停止。
+# 题目是「移除遮挡后 8s」，这里从「判定丢失」开始给 10s，含 ~2s 遮挡余量；
+# 若现场偏紧可调大。
+D_RECAP_WINDOW = 10.0       # 遮挡重捕获总窗口（s）
+# search_target（保留的备用搜索工具）使用的扫描步长 / 转速
+SEARCH_SWEEP_STEP = 3.0     # 每帧前进多少度（度/帧）
+SEARCH_SWEEP_RPM = 15       # 扫描转速（rpm 决定电机实际跟随速度）
 
 # ---------------- X 手动预览参数 ----------------
 MANUAL_YAW_STEP = 2.0       # （无异步按键能力时的兑底）每次按键转多少度
@@ -258,6 +279,8 @@ def _draw_low_conf(vis, detector, model_img) -> None:
   每 _LOW_CONF_EVERY 帧才做一次，避免拖慢预览 / 识别线程。
   """
   global _low_conf_counter
+  if not getattr(detector, "lowconf", True):
+    return                       # 按需求临时关掉（跟踪/搜索要保帧率）
   _low_conf_counter += 1
   if _low_conf_counter % _LOW_CONF_EVERY != 0:
     return
@@ -460,7 +483,7 @@ def pump_preview(detector, label: str = "", detect: bool = False) -> None:
     pass
 
 
-def _wait_command(detector, prompt: str) -> str:
+def _wait_command(detector, prompt: str, tag: str = "[B]") -> str:
   """边刷新预览窗口边读控制台输入（避免窗口「未响应」）。
 
   Windows 用 `msvcrt` 轮询按键；其它平台退回普通 `input()`。
@@ -475,7 +498,7 @@ def _wait_command(detector, prompt: str) -> str:
   buf: list[str] = []
   while True:
     if detector.show:                    # 每轮刷一帧预览 + waitKey，窗口保持响应
-      pump_preview(detector, "[B] 输入数字/R，回车确认")
+      pump_preview(detector, f"{tag} 输入数字，回车确认（空=返回）")
     if msvcrt.kbhit():
       ch = msvcrt.getwch()
       if ch in ("\r", "\n"):
@@ -827,11 +850,18 @@ def scan_digits(gimbal: Gimbal, detector) -> list[int]:
   if pitch_center is None:
     print(f"!! 检测样本不足以估算视中心 pitch（分层 {detail}），本次不保存")
   else:
-    path = save_pitch_center(pitch_center, samples=len(snap),
-                             layers=detail, source="scan")
-    print(f"[A] 视中心压在目标水平线上的 pitch：{pitch_center:+.2f}°"
-          f"（样本 {len(snap)} 帧，分层 {detail}）")
-    print(f"[A] 已保存 -> {path}")
+    # 拟合可能外推到量程外：略超 -> 夹到边界；远超 -> 不可信，不保存
+    fitted = _fit_limited(float(pitch_center), hcfg.PITCH_RANGE,
+                          "视中心 pitch")
+    if fitted is None:
+      print("!! 拟合出的视中心 pitch 不可信（远超量程），本次不保存；"
+            "B 将直接使用记录位置")
+    else:
+      path = save_pitch_center(fitted, samples=len(snap),
+                               layers=detail, source="scan")
+      print(f"[A] 视中心压在目标水平线上的 pitch：{fitted:+.2f}°"
+            f"（样本 {len(snap)} 帧，分层 {detail}）")
+      print(f"[A] 已保存 -> {path}")
   if cost > SCAN_TIME_LIMIT:
     print(f"!! 云台动作超过限时 {SCAN_TIME_LIMIT:.0f}s，清单已按截止时间冻结"
           f"（可调大 SCAN_RPM 或检查机械限位）")
@@ -853,28 +883,44 @@ def _clamp_range(value: float, limits: tuple[float, float]) -> float:
   return max(low, min(high, value))
 
 
+def _fit_limited(value: float, limits: tuple[float, float],
+                 what: str) -> float | None:
+  """按软限位处理目标角：容忍带内夹到边界，超出容忍返回 None（忽略）。
+
+  与 `Gimbal._move` 的策略一致：
+    - 略超量程（≤ `hcfg.LIMIT_TOL`）：朝该方向调整到量程边界，绝不越界；
+    - 远超量程：这个「目标」不可能是场内的有效对象（误检 / 错误记录），
+      打印说明后返回 None，由调用方忽略它。
+  """
+  low, high = sorted(limits)
+  if low <= value <= high:
+    return value
+  tol = float(hcfg.LIMIT_TOL)
+  if low - tol <= value <= high + tol:
+    clamped = max(low, min(high, value))
+    print(f"[限位] {what} {value:+.1f}° 略超量程 "
+          f"[{low:+.1f}°, {high:+.1f}°]，按边界 {clamped:+.1f}° 执行")
+    return clamped
+  print(f"!! {what} {value:+.1f}° 远超量程 [{low:+.1f}°, {high:+.1f}°]"
+        f"（容忍 ±{tol:.1f}°），忽略：并非有效目标对象")
+  return None
+
+
 def _yaw_clamp(value: float) -> float:
   """闭环用的 yaw 夹紧（两端各留 `LOCK_RANGE_MARGIN`，避开 0°/360° 边界）。"""
   low, high = sorted(hcfg.YAW_RANGE)
   return max(low + LOCK_RANGE_MARGIN, min(high - LOCK_RANGE_MARGIN, value))
 
 
-def _yaw_waypoints() -> list[float]:
-  """从 0° 出发覆盖整个 yaw 量程的搜索航点（先左后右，走最少的路）。
-
-  Returns:
-      list[float]: 例如量程 ±60°、步长 15° -> [-15, -30, -45, -60, 15, 30, 45, 60]
-  """
-  lo, hi = hcfg.YAW_RANGE
-  n_left = max(1, int(round(abs(lo) / LOCK_SEARCH_STEP)))
-  n_right = max(1, int(round(hi / LOCK_SEARCH_STEP)))
-  left = [max(lo, -k * LOCK_SEARCH_STEP) for k in range(1, n_left + 1)]
-  right = [min(hi, k * LOCK_SEARCH_STEP) for k in range(1, n_right + 1)]
-  return left + right
-
-
 def _pitch_layers() -> list[float]:
-  """搜索用的俯仰层：先零位层（竖直视场一般已覆盖高低两层目标），再高低层。"""
+  """搜索用的俯仰层：先零位层（竖直视场一般已覆盖高低两层目标），再高低层。
+
+  如果俯仰软限位本身很窄（宽度 < 10°），分层没意义（上下只有几度，
+  视场早就盖住了），直接只在当前/零位层扫，避免云台上下乱跳浪费时间。
+  """
+  lo, hi = sorted(hcfg.PITCH_RANGE)
+  if hi - lo < 10.0:
+    return [0.0]
   layers = [0.0]
   for pitch in hcfg.PITCH_RANGE:
     if all(abs(pitch - q) > 1e-6 for q in layers):
@@ -884,7 +930,8 @@ def _pitch_layers() -> list[float]:
 
 def grab_target(detector, target_id: int,
                 min_score: float = LOCK_MIN_SCORE,
-                label: str = ""
+                label: str = "",
+                strict: bool = False,
                 ) -> tuple[float, float, float] | None:
   """取一帧并检测，返回指定 ID 最高分检出的 `(cx, cy, score)`。
 
@@ -925,9 +972,10 @@ def grab_target(detector, target_id: int,
     elif fallback is None or s > fallback[2]:
       fallback = (cx, cy, s)
 
-  if best is None and fallback is not None:
+  if best is None and fallback is not None and not strict:
     # ID 都不匹配时按最高分框兜底：B 已到记录位置，画面里的框就是目标，
     # 不因一个数字标签错误（如 6 被认成 5）或同时出现多个噪声框而误判“丢失”。
+    # strict=True（D 遮挡重捕获）时**不兜底**，绝不能锁定别的数字代替。
     now = time.time()
     if now - _FALLBACK_NOTE_T > 2.0:
       _FALLBACK_NOTE_T = now
@@ -980,7 +1028,8 @@ def _draw_track_box(vis, cx: float, cy: float,
 
 def stop_and_look(detector, target_id: int, label: str = "",
                   frames: int = LOCK_LOOK_FRAMES,
-                  settle: float = LOCK_LOOK_SETTLE
+                  settle: float = LOCK_LOOK_SETTLE,
+                  strict: bool = False,
                   ) -> tuple[float, float, float] | None:
   """停稳后连续看几帧再判断（比单帧可靠，避开运动余震 / 偶然漏检）。
 
@@ -1009,7 +1058,7 @@ def stop_and_look(detector, target_id: int, label: str = "",
         break
   best: tuple[float, float, float] | None = None
   for _ in range(max(1, int(frames))):
-    det = grab_target(detector, target_id, label=label)
+    det = grab_target(detector, target_id, label=label, strict=strict)
     if det is not None and (best is None or det[2] > best[2]):
       best = det
   return best
@@ -1035,31 +1084,92 @@ def _is_centered(cx: float, cy: float) -> bool:
 
 def search_target(gimbal: Gimbal, detector,
                   target_id: int,
-                  deadline: float) -> tuple[float, float] | None:
-  """按航点自主搜索指定目标，返回第一次看到它的 `(yaw, pitch)`。
+                  deadline: float,
+                  strict: bool = False,
+                  tag: str = "[D]",
+                  ) -> tuple[float, float] | None:
+  """像 C 一样**边转边扫**地找目标（不停下来抽帧）。
 
-  只依赖现场画面（不使用任何预存位置），从当前姿态开始：
-  先在零位俯仰层横扫 yaw，再依次下探 / 上抬到 `hcfg.PITCH_RANGE` 的两层。
+  每帧检测一次：没看到就基于**实测角**再往前转 `SEARCH_SWEEP_STEP` 度，
+  用 `wait=False` 连发绝对目标，云台连续平滑地扫、画面不中断；
+  转到 yaw 量程端点自动换向，来回各一趟算这一层扫完，然后换下一 pitch 层
+  （层间才停稳一次，不是逐点停-看-停-看）。
+
+  只依赖现场画面，不使用任何预存位置。
 
   Args:
       gimbal: 已打开的云台。
       detector: 已打开的 `CameraDetector`。
       target_id: 指定的数字 ID。
       deadline: `time.time()` 时间戳；超过它立即放弃。
+      strict: True 时只认 `target_id` 本身，绝不拿别的数字兜底。
+      tag: 预览窗口标签前缀。
 
   Returns:
-      发现目标时的 `(yaw, pitch)`（度）；超时未找到返回 None。
+      看到目标时的 `(yaw, pitch)`（实测角，度）；`deadline` 前没找到返回 None。
   """
+  lo, hi = sorted(hcfg.YAW_RANGE)
+  lo, hi = lo + LOCK_RANGE_MARGIN, hi - LOCK_RANGE_MARGIN
+  if hi <= lo:
+    lo, hi = sorted(hcfg.YAW_RANGE)
+
+  cur_yaw, cur_pitch = _pose_now(gimbal)
+  # 固定从零位层开始扫（不要按「离当前最近」排序）：上次若停在上层，
+  # 按最近优先会又从上层开始，一旦目标在上方就在天花板处命中，
+  # 留给居中闭环的抬头空间几乎为零。零位层视场已覆盖 ±27°，先扫它最省事。
   for pitch in _pitch_layers():
-    for yaw in _yaw_waypoints():
-      if time.time() >= deadline:
+    if time.time() >= deadline:
+      return None
+    pitch = _clamp_range(pitch, hcfg.PITCH_RANGE)
+    if abs(pitch - cur_pitch) > 1e-3:
+      try:                          # 换层：只有这里要等一次到位
+        gimbal.adjust_posi(cur_yaw, pitch, tol=LOCK_TRAVEL_TOL)
+      except Exception as exc:      # noqa: BLE001
+        gimbal.emergency_stop()
+        print(f"!! {tag} 换层移动异常，已急停：{exc}")
         return None
-      gimbal.adjust_posi(yaw, pitch, tol=LOCK_TRAVEL_TOL)   # 快速到位（容差）
-      # 停下来再看，避免把运动模糊当成“没看到”
-      if stop_and_look(detector, target_id,
-                       label=f"[B] 搜索 {target_id} yaw={yaw:+.0f}°"
-                       ) is not None:
-        return yaw, pitch
+      cur_pitch = pitch
+
+    yaw = float(cur_yaw)
+    direction = 1.0
+    ends = 0                        # 撞到端点的次数（2 = 来回一趟扫完）
+    while time.time() < deadline:
+      r = _detect_once(detector,
+                       f"{tag} 扫描 {target_id} yaw={yaw:+.0f}° "
+                       f"pitch={pitch:+.0f}°")
+      if r is not None:
+        det = _pick_target(r[0], r[1], r[2], target_id)
+        if det is None and not strict:
+          # 非严格模式：按画面里最高分框兜底
+          best = None
+          for pt, _d, s in zip(r[0], r[1].tolist(), r[2].tolist()):
+            s = float(s)
+            if s < LOCK_MIN_SCORE:
+              continue
+            if best is None or s > best[2]:
+              best = (float(pt[:, 0].mean()), float(pt[:, 1].mean()), s)
+          det = best
+        if det is not None:
+          y_m = gimbal.read_angle('yaw')
+          return (float(y_m) if y_m is not None else yaw, pitch)
+
+      # 没看到：基于实测角继续朝当前方向推进，边转边找
+      y_m = gimbal.read_angle('yaw')
+      yaw = (float(y_m) if y_m is not None else yaw) \
+          + direction * SEARCH_SWEEP_STEP
+      if direction > 0 and yaw >= hi:
+        yaw, direction, ends = hi, -1.0, ends + 1
+      elif direction < 0 and yaw <= lo:
+        yaw, direction, ends = lo, 1.0, ends + 1
+      if ends >= 2:
+        break                       # 这一层来回扫完，换层
+      try:
+        gimbal.goto(yaw=yaw, pitch=pitch, wait=False)
+      except Exception as exc:      # noqa: BLE001
+        gimbal.emergency_stop()
+        print(f"!! {tag} 扫描运动异常，已急停：{exc}")
+        return None
+    cur_yaw = _yaw_clamp(yaw)
   return None
 
 
@@ -1161,8 +1271,260 @@ class TrackKF:
             float(self.x[1]) + dvy)
 
 
+class _TrackLoop:
+  """C / D 共用的帧级跟踪环路（检测 → 卡尔曼 + 低通 → 实测角小步进）。
+
+  D（遮挡重捕获）的搜索 / 锁定 / 重捕获直接复用 C（平台锁定）的这一套
+  控制环路，保证两者的居中和丢失处理行为完全一致：
+
+  - 每帧检测一次，卡尔曼估计位置/速度，低通平滑（只平滑、不预测）；
+  - 以云台**实测角**为基准做比例定位，小步 `goto(wait=False)` 连续跟随；
+  - 目标静止（最近几帧 cx 不变）时冻结，不再下发；
+  - 丢失时：边界消失直接双向扫描找回，画面内消失先原地等，
+    搜索超时后回零等待（`home_on_timeout=True`）或继续搜索。
+
+  调用方每个循环迭代调一次 `step()`，并自行决定何时退出。
+  """
+
+  def __init__(self, yaw: float, pitch: float) -> None:
+    self.yaw = float(yaw)             # 最近一次下发的指令角
+    self.pitch = float(pitch)
+    self.kf: TrackKF | None = None
+    self.sx = self.sy = 0.5           # 低通平滑后的目标中心
+    self.miss = 0                     # 连续漏检帧数
+    self.cx_hist: list[float] = []    # 最近几帧观测 cx（目标静止检测）
+    # 丢失处理状态：None / 'search'（双向扫描）/ 'wait'（先原地等）/ 'home'
+    self.lost_mode: str | None = None
+    self.lost_since = 0.0
+    self.lost_cx = self.lost_cy = 0.5
+    self.scan_dir = 1.0               # 搜索找回时的扫描方向（+1 / -1）
+    self.last_t = time.time()
+    self.found = False                # 本帧是否看到目标
+    self.moving = True                # 目标是否在画面里移动
+    self.ex = self.ey = 0.0           # 本帧用于控制的位置误差
+    self.step_yaw = self.step_pitch = 0.0   # 本帧实际下发的修正量（度）
+    self.dead = False                 # 运动异常已急停，调用方应退出
+
+  def step(self, gimbal: Gimbal, detector, target_id: int, *,
+           gain: float, deadband: float, max_step: float,
+           tag: str = "[C]",
+           home_on_timeout: bool = True,
+           wait_time: float = LOST_WAIT_TIME,
+           freeze_static: bool = True,
+           center_tol: float = LOCK_CENTER_TOL,
+           min_step: float = 0.0,
+           ) -> tuple | None:
+    """跑一帧：取帧 → 检测 → 滤波 → 小步进下发。
+
+    Args:
+        gain / deadband / max_step: 跟踪参数（C 可用滑条实时调）。
+        freeze_static: 目标静止（画面里不移动）时是否冻结不下发。
+            C 用 True（防旧积分器式的“结尾猛冲”）；D 用 False——D 需要
+            主动收敛到中心，静止但偏离目标仍要微调。
+        center_tol: 「居中」判定容差（归一化）。D 传入含死区的宽容差。
+        min_step: 最小修正步长（度，0 = 不启用）。误差超容差时保证电机
+            能越过启动死区，避免「差一点点但电机不动」的死锁。
+
+    Returns:
+        `(vis, centered)`：`vis` 是画好的预览图（调用方负责 imshow），
+        `centered` 表示平滑后的目标中心是否落在居中容差内；
+        取帧失败返回 None。
+    """
+    ok, frame = detector.cap.read()
+    if not ok or frame is None:
+      return None
+
+    frame = detector.rotate_frame(frame)
+    model_img, _ = detector.crop_for_model(frame)
+    pts, digits, scores = detector.detect(model_img)
+
+    vis = detector.draw(model_img, (pts, digits, scores))
+    _draw_offset_vectors(vis, (pts, digits, scores))
+    # 注意：跟踪**不做** _draw_low_conf 的额外低阈值推理——那次前向
+    # 要几十 ms，会明显拉高控制延迟（帧率低→延迟大→临界增益很低，
+    # 增益高了就震、低了就不跟手）。跟踪只要主推理就够。
+
+    now = time.time()
+    dt = min(max(now - self.last_t, 0.0), 0.2)
+    self.last_t = now
+
+    det = _pick_target(pts, digits, scores, target_id)
+    self.found = det is not None
+    if det is not None:
+      cx, cy, _score = det
+      self.miss = 0
+      if self.lost_mode is not None:
+        print(f"{tag} 重新找到目标，恢复跟踪")
+        self.lost_mode = None
+        self.cx_hist.clear()
+      if self.kf is None:
+        self.kf = TrackKF(cx, cy, dt)
+        self.sx, self.sy = cx, cy
+      else:
+        self.kf.predict(dt)
+        self.kf.update(cx, cy)
+        # 低通平滑：**只平滑、不预测**。目标停下时低通值只会停在原地，
+        # 不会像匀速模型那样继续往前飞——从结构上杜绝“结尾猛冲”。
+        self.sx = TRACK_LPF * self.sx + (1.0 - TRACK_LPF) * cx
+        self.sy = TRACK_LPF * self.sy + (1.0 - TRACK_LPF) * cy
+      _draw_track_box(vis, cx, cy)
+      self.cx_hist.append(float(cx))
+      if len(self.cx_hist) > 4:
+        self.cx_hist.pop(0)
+    else:
+      self.miss += 1
+      if self.kf is not None:
+        self.kf.predict(dt)
+      if self.miss <= TRACK_MISS_MAX:
+        # 短时漏检：按漏检容忍，预测位置顶上，不急着处置
+        if self.kf is not None:
+          _draw_track_box(vis, self.sx, self.sy, predicted=True)
+      else:
+        self._on_lost(gimbal, detector, now, tag=tag,
+                      home_on_timeout=home_on_timeout,
+                      wait_time=wait_time)
+
+    # 宽容差不能小于死区，否则「不修正又判不中」会死锁
+    center_tol = max(float(center_tol), float(deadband))
+    centered = (self.found
+                and abs(self.sx - 0.5) <= center_tol
+                and abs(self.sy - 0.5) <= center_tol)
+
+    # 目标静止检测：看最近 4 帧观测 cx 是否**单调**变化。
+    # 单调 = 在移动（哪怕很慢）；没有方向 = 噪声 = 已经停下。
+    # 停在原地时必须冻结 goto，否则“指令角”会继续向前累加，云台就
+    # 朝那个虚高的指令角冲出去（「末尾加速冲出去」）。
+    self.moving = True
+    if len(self.cx_hist) >= 4:
+      diffs = [self.cx_hist[i + 1] - self.cx_hist[i]
+               for i in range(len(self.cx_hist) - 1)]
+      same_dir = all(d > 0 for d in diffs) or all(d < 0 for d in diffs)
+      span = abs(self.cx_hist[-1] - self.cx_hist[0])
+      self.moving = bool(same_dir and span > 0.01)
+
+    self.ex = self.ey = 0.0
+    self.step_yaw = self.step_pitch = 0.0
+    if self.kf is not None and self.miss <= TRACK_MISS_MAX:
+      # 用低通平滑后的位置算误差（无预瞄、无预测超前）
+      self.ex = self.sx - 0.5
+      self.ey = self.sy - 0.5
+      if not self.moving and freeze_static:
+        self.ex = self.ey = 0.0        # 目标停了：冻结，不再下发
+      elif abs(self.ex) > deadband or abs(self.ey) > deadband:
+        dyaw = self.ex * TRACK_FOV_DEG * TRACK_YAW_SIGN
+        dpitch = -self.ey * TRACK_FOV_DEG * TRACK_PITCH_SIGN
+        # 关键：以云台**实测**角度为基准做比例定位，而不是自己累加的虚拟角。
+        # 之前 `yaw += step` 等价于积分器，在「相机+推理+电机」的固定延迟下
+        # 形成负阻尼——越矫正越过头、震荡越来越大。比例定位不累积，
+        # 从根上消除发散，也不会在目标停下后继续累加把镜头带走。
+        cur_yaw = gimbal.read_angle('yaw')
+        cur_pitch = gimbal.read_angle('pitch')
+        base_yaw = float(cur_yaw) if cur_yaw is not None else float(self.yaw)
+        base_pitch = (float(cur_pitch) if cur_pitch is not None
+                      else float(self.pitch))
+        self.step_yaw = _clip(dyaw * gain, max_step)
+        self.step_pitch = _clip(dpitch * gain, max_step * 0.5)
+        # 最小步长：误差确实超容差时，保证电机能越过启动死区（否则不动）
+        if min_step > 0:
+          if abs(self.ex) > center_tol and abs(self.step_yaw) < min_step:
+            self.step_yaw = min_step if dyaw > 0 else -min_step
+          if abs(self.ey) > center_tol and abs(self.step_pitch) < min_step:
+            self.step_pitch = min_step if dpitch > 0 else -min_step
+        new_yaw = _yaw_clamp(base_yaw + self.step_yaw)
+        new_pitch = _clamp_range(base_pitch + self.step_pitch,
+                                 hcfg.PITCH_RANGE)
+        self.yaw, self.pitch = new_yaw, new_pitch
+        try:
+          gimbal.goto(yaw=new_yaw, pitch=new_pitch, wait=False)
+        except Exception as exc:        # noqa: BLE001
+          gimbal.emergency_stop()
+          print(f"!! {tag} 跟踪运动异常，已急停：{exc}")
+          self.dead = True
+
+    return vis, centered
+
+  def _on_lost(self, gimbal: Gimbal, detector, now: float, *,
+               tag: str, home_on_timeout: bool, wait_time: float) -> None:
+    """长期丢失处理：边界消失→朝消失方向追；画面内→先等；超时→回零/继续搜。"""
+    if self.lost_mode is None:
+      self.lost_cx, self.lost_cy = self.sx, self.sy
+      self.lost_since = now
+      edge = (self.lost_cx < LOST_EDGE_THR
+              or self.lost_cx > 1.0 - LOST_EDGE_THR
+              or self.lost_cy < LOST_EDGE_THR
+              or self.lost_cy > 1.0 - LOST_EDGE_THR)
+      if edge:
+        self.lost_mode = 'search'
+        # 先朝目标消失的方向扫（大概率就在那边）
+        self.scan_dir = (1.0 if (self.lost_cx - 0.5) * TRACK_YAW_SIGN > 0
+                         else -1.0)
+        print(f"{tag} 目标从边界消失（x={self.lost_cx:.2f} "
+              f"y={self.lost_cy:.2f}），开始搜索找回"
+              f"（最多 {LOST_SEARCH_TIME:.0f}s）…")
+      else:
+        self.lost_mode = 'wait'
+        print(f"{tag} 目标在画面内消失（x={self.lost_cx:.2f} "
+              f"y={self.lost_cy:.2f}），原地等 {wait_time:.0f}s"
+              f"（等不到就全范围搜索）…")
+
+    if self.lost_mode == 'wait':
+      if now - self.lost_since >= wait_time:
+        print(f"{tag} 等待超时，开始全范围搜索找回…")
+        self.lost_mode = 'search'
+        self.lost_since = now
+        self.scan_dir = 1.0
+    elif self.lost_mode == 'search':
+      if now - self.lost_since < LOST_SEARCH_TIME:
+        # 双向扫描（到 yaw 端点自动换向），边转边找；每帧以实测角为基准
+        cur = gimbal.read_angle('yaw')
+        base = float(cur) if cur is not None else float(self.yaw)
+        ny = base + self.scan_dir * LOST_SEARCH_STEP
+        lo, hi = sorted(hcfg.YAW_RANGE)
+        lo, hi = lo + LOCK_RANGE_MARGIN, hi - LOCK_RANGE_MARGIN
+        if self.scan_dir > 0 and ny >= hi:
+          ny, self.scan_dir = hi, -1.0
+        elif self.scan_dir < 0 and ny <= lo:
+          ny, self.scan_dir = lo, 1.0
+        self.yaw = _yaw_clamp(ny)
+        try:
+          gimbal.goto(yaw=self.yaw, pitch=self.pitch, wait=False)
+        except Exception as exc:        # noqa: BLE001
+          gimbal.emergency_stop()
+          print(f"!! {tag} 搜索运动异常，已急停：{exc}")
+          self.dead = True
+      elif home_on_timeout:
+        print(f"{tag} 搜索超时未找回，回零等待…")
+        self.lost_mode = 'home'
+        self.lost_since = now
+        self.yaw, self.pitch = 0.0, 0.0
+        self._back_home_wait(gimbal, detector, tag)
+      else:
+        # 窗口有限（如 D 重捕获）：不回零，从当前位置继续一轮搜索
+        print(f"{tag} 搜索一轮未找回，继续搜索…")
+        self.lost_since = now
+        self.scan_dir = 1.0
+    # lost_mode == 'home'：回零后停在那继续等，找到目标会自动恢复
+
+  @staticmethod
+  def _back_home_wait(gimbal: Gimbal, detector, tag: str) -> bool:
+    """回零并停在那等待（阻塞，带异常保护）。"""
+    try:
+      gimbal.set_speed(rpm=LOCK_TRAVEL_RPM, acc=1)
+      gimbal.backhome(to_zero_point=False, tol=LOCK_TRAVEL_TOL,
+                      on_tick=lambda: pump_preview(detector,
+                                                   f"{tag} 回零等待…"))
+      gimbal.set_speed(rpm=TRACK_RPM, acc=1)
+      return True
+    except Exception as exc:            # noqa: BLE001
+      gimbal.emergency_stop()
+      print(f"!! {tag} 回零失败：{exc}")
+      return False
+
+
 def center_target(gimbal: Gimbal, detector, target_id: int,
-                  deadline: float, pose: tuple[float, float]
+                  deadline: float, pose: tuple[float, float],
+                  strict: bool = False,
+                  tag: str = "[B]",
                   ) -> tuple[bool, float, tuple[float, float], float, float]:
   """视觉闭环把目标拉到画面中心，并要求连续 `LOCK_CENTER_HOLD` 秒在容差内。
 
@@ -1201,10 +1563,11 @@ def center_target(gimbal: Gimbal, detector, target_id: int,
     if need_look:
       # 停下 → 等等画面不震 → 连看几帧，而不是边走边判断
       det = stop_and_look(detector, target_id,
-                          label=f"[B] 居中 ID={target_id}")
+                          label=f"{tag} 居中 ID={target_id}", strict=strict)
       need_look = False
     else:
-      det = grab_target(detector, target_id, label=f"[B] 居中 ID={target_id}")
+      det = grab_target(detector, target_id,
+                        label=f"{tag} 居中 ID={target_id}", strict=strict)
     if det is None:
       # 偶发漏检：让卡尔曼预测位置顶上，连续漏检 LOCK_MISS_MAX 帧才判丢失
       miss += 1
@@ -1247,7 +1610,7 @@ def center_target(gimbal: Gimbal, detector, target_id: int,
 
     iters += 1
     if iters > LOCK_MAX_ITERS:
-      print(f"!! [B] 闭环修正超过 {LOCK_MAX_ITERS} 轮仍未居中，放弃（防止持续转动）")
+      print(f"!! {tag} 闭环修正超过 {LOCK_MAX_ITERS} 轮仍未居中，放弃（防止持续转动）")
       return False, time.time() - t0, (yaw, pitch), sign_yaw, sign_pitch
 
     dyaw, dpitch = _center_error(cx, cy, sign_yaw, sign_pitch)
@@ -1268,6 +1631,82 @@ def center_target(gimbal: Gimbal, detector, target_id: int,
     need_look = True                  # 转过去之后先停下再看
 
   return False, time.time() - t0, (yaw, pitch), sign_yaw, sign_pitch
+
+
+def track_until_centered(gimbal: Gimbal, detector, target_id: int,
+                         deadline: float | None, pose: tuple[float, float],
+                         tag: str = "[D]",
+                         home_on_timeout: bool = False,
+                         wait_time: float = LOST_WAIT_TIME,
+                         stop_on_key: bool = True,
+                         ) -> tuple[bool, tuple[float, float]]:
+  """用 C 的跟踪环路把目标锁进画面中心，直到「连续 LOCK_CENTER_HOLD 秒」居中。
+
+  D（遮挡重捕获）的搜索 / 锁定 / 重捕获都走这里，和 C（平台锁定）共用
+  `_TrackLoop` 的同一套控制：卡尔曼 + 低通 + 实测角小步进 + 丢失自动搜索，
+  行为与 C 完全一致。区别只在于：这里一旦达成连续居中就返回（C 是一直跟到
+  用户按 q 退出）。
+
+  Args:
+      gimbal: 已打开的云台。
+      detector: 已打开的 `CameraDetector`。
+      target_id: 指定的数字 ID（只认它本身，绝不拿别的数字代替）。
+      deadline: 完成时限（`time.time()` 时间戳）；**None = 不限时**，
+          持续跟踪直到达成居中或用户手动停止（D 锁定阶段用）。
+      pose: 初始 `(yaw, pitch)`（读不到实测角时的备胎）。
+      tag: 日志 / 预览窗口标签前缀。
+      home_on_timeout: 丢失搜索超时后是否回零等待；D 用 False（继续搜索）。
+      wait_time: 画面内消失后先原地等多久再开始搜索（s）。
+      stop_on_key: True 时预览窗口里按 q / ESC 可随时手动停止（返回 False）。
+
+  Returns:
+      `(是否达成连续居中, 结束时的 (yaw, pitch))`。
+  """
+  st = _TrackLoop(*pose)
+  in_since: float | None = None       # 连续居中的计时起点
+  shown = False                       # 预览窗口是否已显示过
+  while deadline is None or time.time() < deadline:
+    out = st.step(gimbal, detector, target_id,
+                  gain=TRACK_GAIN, deadband=TRACK_DEADBAND,
+                  max_step=TRACK_MAX_STEP, tag=tag,
+                  home_on_timeout=home_on_timeout, wait_time=wait_time,
+                  freeze_static=False, center_tol=TRACK_CENTER_TOL,
+                  min_step=TRACK_MIN_STEP)
+    if out is None:
+      time.sleep(0.01)
+      continue
+    vis, centered = out
+    if st.dead:
+      break
+
+    if centered:
+      if in_since is None:
+        in_since = time.time()
+      if time.time() - in_since >= LOCK_CENTER_HOLD:
+        return True, (st.yaw, st.pitch)
+    else:
+      in_since = None
+
+    if detector.show:
+      state = st.lost_mode or ("居中" if centered else "跟踪")
+      hud = (f"{tag} ID={target_id} yaw={st.yaw:+.1f} pitch={st.pitch:+.1f} "
+             f"miss={st.miss} {state}")
+      cv2.putText(vis, hud, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
+                  (0, 255, 255), 2, cv2.LINE_AA)
+      try:
+        if shown and _preview_window_closed(detector.window_name):
+          # 锁定阶段不限时，无窗口就没法按键停下：关窗口也视为手动停止
+          print(f"{tag} 预览窗口已关闭，手动停止")
+          return False, (st.yaw, st.pitch)
+        cv2.imshow(detector.window_name, vis)
+        key = cv2.waitKey(1) & 0xFF
+        if stop_on_key and key in (27, ord('q'), ord('Q')):
+          print(f"{tag} 手动停止（q/ESC）")
+          return False, (st.yaw, st.pitch)
+        shown = True
+      except cv2.error:
+        detector.show = False
+  return False, (st.yaw, st.pitch)
 
 
 def hold_target(gimbal: Gimbal, detector, target_id: int,
@@ -1382,12 +1821,26 @@ def lock_target(gimbal: Gimbal, detector, target_id: int) -> dict:
     print(f"[B] ID={target_id} 没有记录位置：请先跑一次 A 自主巡检")
     return report
 
+  # 记录位置 / 视中心 pitch 也可能是错的（A 拟合外推、文件手改等）：
+  # 略超量程 -> 夹到边界；远超量程 -> 忽略该值（并非有效目标）。
+  yaw_fit = _fit_limited(float(pose[0]), hcfg.YAW_RANGE,
+                         f"ID={target_id} 记录 yaw")
+  pitch_fit = _fit_limited(float(pose[1]), hcfg.PITCH_RANGE,
+                           f"ID={target_id} 记录 pitch")
+  start_pose = [yaw_fit if yaw_fit is not None else 0.0,
+                pitch_fit if pitch_fit is not None else 0.0]
+
   # 俯仰初值优先用 A 估算的「视中心 pitch」（目标大致同水平线），比「扫到
   # 目标时的分层 pitch」更接近目标中心高度，闭环只需小幅微调、动作更小。
-  start_pose = [float(pose[0]), float(pose[1])]
   pitch_center = load_pitch_center()
   if pitch_center is not None:
-    start_pose[1] = float(pitch_center)
+    center_fit = _fit_limited(float(pitch_center), hcfg.PITCH_RANGE,
+                              "视中心 pitch")
+    if center_fit is not None:
+      start_pose[1] = center_fit
+    else:
+      print(f"[B] 忽略记录的视中心 pitch，沿用记录位置 "
+            f"pitch={start_pose[1]:+.1f}°")
 
   gimbal.set_speed(rpm=LOCK_SEARCH_RPM, acc=1)
   t0 = time.time()
@@ -1467,12 +1920,140 @@ def run_locked_mode(gimbal: Gimbal, detector) -> None:
     close_preview(detector, "[B] 已退出指定锁定，预览已关闭（回菜单后可重开）")
 
 
+def _detect_once(detector, label: str = ""):
+  """取一帧检测并刷新预览，返回 `(pts, digits, scores)` 或 None。"""
+  ok, frame = detector.cap.read()
+  if not ok or frame is None:
+    return None
+  frame = detector.rotate_frame(frame)
+  model_img, _ = detector.crop_for_model(frame)
+  pts, digits, scores = detector.detect(model_img)
+  show_preview(detector, model_img, (pts, digits, scores), label)
+  return pts, digits, scores
+
+
+def _pose_now(gimbal: Gimbal) -> tuple[float, float]:
+  """读当前 yaw/pitch（读不到用 0）。"""
+  y = gimbal.read_angle('yaw')
+  p = gimbal.read_angle('pitch')
+  return (float(y) if y is not None else 0.0,
+          float(p) if p is not None else 0.0)
+
+
+def _wait_target_lost(detector, target_id: int, need_frames: int,
+                      timeout: float = 15.0) -> bool:
+  """等目标被遮挡到「连续 need_frames 帧看不到」；超时返 False。"""
+  miss = 0
+  t0 = time.time()
+  while time.time() - t0 < timeout:
+    r = _detect_once(detector, f"[D] 等待遮挡（目标 {target_id}）…")
+    if r is None:
+      time.sleep(0.02)
+      continue
+    pts, digits, scores = r
+    if _pick_target(pts, digits, scores, target_id) is None:
+      miss += 1
+      if miss >= need_frames:
+        return True
+    else:
+      miss = 0
+  return False
+
+
+def _recapture_round(gimbal: Gimbal, detector, target_id: int) -> bool:
+  """跑一轮 D：搜索并锁定 → 等遮挡 → 重捕获（连续 1s 居中）。
+
+  搜索 / 锁定 / 重捕获都用 C 平台锁定的帧级跟踪环路（`_TrackLoop`）：
+  找到目标即一边跟一边居中，丢失时自动扫描找回，不再「停下抽帧」。
+  锁定阶段不限时，连续跟踪直到锁定或用户按 q/ESC 手动停止。
+  """
+  print(f"[D] 搜索并锁定目标 {target_id}（C 风格帧级跟踪，q/ESC 可停止）…")
+  ok, pose = track_until_centered(
+      gimbal, detector, target_id,
+      deadline=None,                    # 不限时：连续跟踪直到锁定或手动停止
+      pose=_pose_now(gimbal), tag="[D]", wait_time=1.0)
+  if not ok:
+    print("[D] 锁定已停止（未达成连续居中）")
+    return False
+  print(f"[D] 已锁定目标 {target_id}（yaw={pose[0]:+.1f}° "
+        f"pitch={pose[1]:+.1f}°）：请遮挡（约 2s 后移除）…")
+
+  if not _wait_target_lost(detector, target_id, D_LOST_FRAMES):
+    print("!! [D] 没检测到遮挡（目标一直可见）")
+    return False
+  print("[D] 目标已丢失（遮挡中），开始重捕获…")
+
+  t0 = time.time()
+  ok, pose = track_until_centered(
+      gimbal, detector, target_id,
+      deadline=t0 + D_RECAP_WINDOW,
+      pose=_pose_now(gimbal), tag="[D]", wait_time=1.0)
+  used = time.time() - t0
+  if ok:
+    print(f"[D] ✓ 重捕获成功：{used:.1f}s 内重新连续居中"
+          f"（yaw={pose[0]:+.1f}° pitch={pose[1]:+.1f}°）")
+  else:
+    print(f"!! [D] 重捕获失败：{D_RECAP_WINDOW:.0f}s 内没重新居中")
+  return ok
+
+
+def run_recapture_mode(gimbal: Gimbal, detector) -> None:
+  """D 遮挡捕捉：输入 ID 跑一轮，跑完回到输入提示（和 B 一样）。
+
+  一轮 = 搜索并锁定 → 等待遮挡 → 遮挡移除后重捕获。
+  搜索 / 锁定 / 重捕获全部复用 C 的帧级跟踪环路（`_TrackLoop`），
+  只认指定 ID，绝不拿别的数字代替。不做自动多次循环。
+  """
+  detector.show = True
+  global _PREVIEW_ANNOUNCED
+  _PREVIEW_ANNOUNCED = False
+  saved_thr = float(detector.thr)
+  saved_lowconf = getattr(detector, "lowconf", True)
+  detector.thr = LOCK_DETECT_THR
+  detector.lowconf = False        # 搜索期间关掉低阈值可视化，保帧率
+  gimbal.set_speed(rpm=TRACK_RPM, acc=1)
+  # 和 C 一样切位置模式：两轴同时下发绝对目标，驱动器各自闭环；
+  # 速度模式下小步进既可能不动（启动死区），又容易冲过头。
+  gimbal.set_move_mode('position')
+  print("[D] 遮挡捕捉：输入数字=跑一轮（搜索→锁定→等遮挡→重捕获），"
+        "R=回零，回车返回菜单；想再来一轮再输一次数字")
+  try:
+    while True:
+      try:
+        raw = _wait_command(
+            detector, "重捕获目标 ID (0-9 / R 回零 / 回车返回) > ", tag="[D]")
+      except KeyboardInterrupt:
+        print()
+        return
+      if not raw:
+        return
+      if raw.upper() == "R":
+        gimbal.set_speed(rpm=LOCK_TRAVEL_RPM, acc=1)
+        with StatusLine("[D] 回零…"):
+          gimbal.backhome(to_zero_point=False, tol=LOCK_TRAVEL_TOL,
+                          on_tick=lambda: pump_preview(detector, "[D] 回零…"))
+        gimbal.set_speed(rpm=TRACK_RPM, acc=1)
+        continue
+      if not raw.isdigit() or not 0 <= int(raw) <= 9:
+        print(f"!! 无效输入：{raw}（0~9 跑一轮，R 回零，回车返回）")
+        continue
+      _recapture_round(gimbal, detector, int(raw))
+  finally:
+    gimbal.set_move_mode('velocity')       # 退出恢复速度模式
+    detector.thr = saved_thr
+    detector.lowconf = saved_lowconf
+    close_preview(detector, "[D] 已退出遮挡捕捉，预览已关闭")
+
+
 def run_tracking_mode(gimbal: Gimbal, detector) -> None:
   """C 平台锁定：持续跟踪指定数字，保持它在画面中心。
 
-  每帧：检测目标 → 卡尔曼估计位置/速度 → 延迟补偿 → 算角度误差 →
+  每帧：检测目标 → 卡尔曼估计位置/速度 → 低通平滑 → 算角度误差 →
   小步进 goto（位置模式 + 帧率级连续跟随）。检测不到时用卡尔曼预测顶上，
   连续漏检 TRACK_MISS_MAX 帧才停止跟随。q / ESC / 窗口 X 退出。
+
+  控制环路封装在 `_TrackLoop` 里，与 D（遮挡重捕获）共用：D 的搜索 /
+  锁定 / 重捕获就是同一套循环，只是「连续 1s 居中」即结束。
   """
   try:
     raw = input("跟踪目标 ID (0-9) > ")
@@ -1519,58 +2100,16 @@ def run_tracking_mode(gimbal: Gimbal, detector) -> None:
   ensure_threshold_trackbar(detector)
   ensure_track_trackbars(detector)      # gain / dead / lat / step 滑条
 
-  kf: TrackKF | None = None
-  miss = 0
-  in_dead = False            # 保留（旧滞回死区变量，现由低通+死区替代）
-  sx = sy = 0.5              # 低通平滑后的目标中心（不预测、不超前）
-  cx_hist: list[float] = []  # 最近几帧观测 cx（目标静止检测用）
-  # 目标丢失处理状态：None / 'search'（边界消失→追）/ 'wait'（内消失→等）/ 'home'
-  lost_mode: str | None = None
-  lost_since = 0.0
-  lost_cx = lost_cy = 0.5
-  search_dy = search_dp = 0.0
-  last_t = time.time()
+  st = _TrackLoop(yaw, pitch)
   shown = False
   print(f"[C] 平台锁定：跟踪数字 {target_id}，q/ESC 退出"
         f"（若画面暂无目标，请先把云台大致对准再进）")
-
-  def _back_home_wait() -> bool:
-    """回零并停在那等待（阻塞，带异常保护）。"""
-    try:
-      gimbal.set_speed(rpm=LOCK_TRAVEL_RPM, acc=1)
-      gimbal.backhome(to_zero_point=False, tol=LOCK_TRAVEL_TOL,
-                      on_tick=lambda: pump_preview(detector, "[C] 回零等待…"))
-      gimbal.set_speed(rpm=TRACK_RPM, acc=1)
-      return True
-    except Exception as exc:      # noqa: BLE001
-      gimbal.emergency_stop()
-      print(f"!! [C] 回零失败：{exc}")
-      return False
 
   try:
     while True:
       if shown and _preview_window_closed(detector.window_name):
         print("!! 预览窗口已关闭，退出跟踪")
         break
-
-      ok, frame = detector.cap.read()
-      if not ok or frame is None:
-        time.sleep(0.01)
-        continue
-
-      frame = detector.rotate_frame(frame)
-      model_img, _ = detector.crop_for_model(frame)
-      pts, digits, scores = detector.detect(model_img)
-
-      vis = detector.draw(model_img, (pts, digits, scores))
-      _draw_offset_vectors(vis, (pts, digits, scores))
-      # 注意：C 跟踪**不做** _draw_low_conf 的额外低阈值推理——那次前向
-      # 要几十 ms，会明显拉高控制延迟（帧率低→延迟大→临界增益很低，
-      # 增益高了就震、低了就不跟手）。跟踪只要主推理就够。
-
-      now = time.time()
-      dt = min(max(now - last_t, 0.0), 0.2)
-      last_t = now
 
       # 从滑条读实时参数（拖动滑条即生效）
       win = detector.window_name
@@ -1583,137 +2122,25 @@ def run_tracking_mode(gimbal: Gimbal, detector) -> None:
         gain, deadband, latency = TRACK_GAIN, TRACK_DEADBAND, TRACK_LATENCY
         max_step = TRACK_MAX_STEP
 
-      det = _pick_target(pts, digits, scores, target_id)
-      if det is not None:
-        cx, cy, _score = det
-        miss = 0
-        if lost_mode is not None:
-          print("[C] 重新找到目标，恢复跟踪")
-          lost_mode = None
-          cx_hist.clear()
-        if kf is None:
-          kf = TrackKF(cx, cy, dt)
-          sx, sy = cx, cy
-        else:
-          kf.predict(dt)
-          kf.update(cx, cy)
-          # 低通平滑：**只平滑、不预测**。目标停下时低通值只会停在原地，
-          # 不会像匀速模型那样继续往前飞——从结构上杜绝“结尾猛冲”。
-          sx = TRACK_LPF * sx + (1.0 - TRACK_LPF) * cx
-          sy = TRACK_LPF * sy + (1.0 - TRACK_LPF) * cy
-        _draw_track_box(vis, cx, cy)
-        cx_hist.append(float(cx))
-        if len(cx_hist) > 4:
-          cx_hist.pop(0)
-      else:
-        miss += 1
-        if kf is not None:
-          kf.predict(dt)
-        if miss <= TRACK_MISS_MAX:
-          # 短时漏检：按漏检容忍，预测位置顶上，不急着处置
-          if kf is not None:
-            _draw_track_box(vis, sx, sy, predicted=True)
-        else:
-          # 长期丢失：先判定「从边界消失」还是「画面内消失」
-          if lost_mode is None:
-            lost_cx, lost_cy = sx, sy
-            lost_since = now
-            edge = (lost_cx < LOST_EDGE_THR or lost_cx > 1.0 - LOST_EDGE_THR
-                    or lost_cy < LOST_EDGE_THR
-                    or lost_cy > 1.0 - LOST_EDGE_THR)
-            if edge:
-              lost_mode = 'search'
-              search_dy = 1.0 if (lost_cx - 0.5) * TRACK_YAW_SIGN > 0 else -1.0
-              search_dp = 1.0 if -(lost_cy - 0.5) * TRACK_PITCH_SIGN > 0 else -1.0
-              print(f"[C] 目标从边界消失（x={lost_cx:.2f} y={lost_cy:.2f}），"
-                    f"朝消失方向搜索…")
-            else:
-              lost_mode = 'wait'
-              print(f"[C] 目标在画面内消失（x={lost_cx:.2f} y={lost_cy:.2f}），"
-                    f"原地等待 {LOST_WAIT_TIME:.0f}s…")
-
-          if lost_mode == 'search':
-            if now - lost_since < LOST_SEARCH_TIME:
-              # 朝目标消失方向加速转动，边转边找
-              new_yaw = _yaw_clamp(yaw + search_dy * LOST_SEARCH_STEP)
-              new_pitch = _clamp_range(
-                  pitch + search_dp * LOST_SEARCH_STEP * 0.6, hcfg.PITCH_RANGE)
-              yaw, pitch = new_yaw, new_pitch
-              try:
-                gimbal.goto(yaw=yaw, pitch=pitch, wait=False)
-              except Exception as exc:    # noqa: BLE001
-                gimbal.emergency_stop()
-                print(f"!! [C] 搜索运动异常，已急停：{exc}")
-                break
-            else:
-              print("[C] 搜索未找到目标，回零等待…")
-              lost_mode = 'home'
-              lost_since = now
-              yaw, pitch = 0.0, 0.0
-              _back_home_wait()
-          elif lost_mode == 'wait':
-            if now - lost_since >= LOST_WAIT_TIME:
-              print("[C] 等待超时，回零…")
-              lost_mode = 'home'
-              lost_since = now
-              yaw, pitch = 0.0, 0.0
-              _back_home_wait()
-          # lost_mode == 'home'：回零后停在那继续等，找到目标会自动恢复
-
-      # 目标静止检测：看最近 4 帧观测 cx 是否**单调**变化。
-      # 单调 = 在移动（哪怕很慢）；没有方向 = 噪声 = 已经停下。
-      # 停在原地时必须冻结 goto，否则“指令角”会继续向前累加，云台就
-      # 朝那个虚高的指令角冲出去（你看到的「末尾加速冲出去」）。
-      moving = True
-      if len(cx_hist) >= 4:
-        diffs = [cx_hist[i + 1] - cx_hist[i]
-                 for i in range(len(cx_hist) - 1)]
-        same_dir = all(d > 0 for d in diffs) or all(d < 0 for d in diffs)
-        span = abs(cx_hist[-1] - cx_hist[0])
-        moving = bool(same_dir and span > 0.01)
-
-      ex = ey = 0.0
-      step_yaw = step_pitch = 0.0
-      if kf is not None and miss <= TRACK_MISS_MAX:
-        # 用低通平滑后的位置算误差（无预瞄、无预测超前）
-        ex = sx - 0.5
-        ey = sy - 0.5
-        if not moving:
-          ex = ey = 0.0                 # 目标停了：冻结，不再下发
-        elif abs(ex) > deadband or abs(ey) > deadband:
-          dyaw = ex * TRACK_FOV_DEG * TRACK_YAW_SIGN
-          dpitch = -ey * TRACK_FOV_DEG * TRACK_PITCH_SIGN
-          # 关键：以云台**实测**角度为基准做比例定位，而不是自己累加的虚拟角。
-          # 之前 `yaw += step` 等价于积分器，在「相机+推理+电机」的固定延迟下
-          # 形成负阻尼——越矫正越过头、震荡越来越大。比例定位不累积，
-          # 从根上消除发散，也不会在目标停下后继续累加把镜头带走。
-          cur_yaw = gimbal.read_angle('yaw')
-          cur_pitch = gimbal.read_angle('pitch')
-          base_yaw = float(cur_yaw) if cur_yaw is not None else float(yaw)
-          base_pitch = (float(cur_pitch) if cur_pitch is not None
-                        else float(pitch))
-          step_yaw = _clip(dyaw * gain, max_step)
-          step_pitch = _clip(dpitch * gain, max_step * 0.5)
-          new_yaw = _yaw_clamp(base_yaw + step_yaw)
-          new_pitch = _clamp_range(base_pitch + step_pitch, hcfg.PITCH_RANGE)
-          yaw, pitch = new_yaw, new_pitch
-          try:
-            gimbal.goto(yaw=yaw, pitch=pitch, wait=False)
-          except Exception as exc:
-            gimbal.emergency_stop()
-            print(f"!! 跟踪运动异常，已急停：{exc}")
-            break
+      out = st.step(gimbal, detector, target_id, gain=gain,
+                    deadband=deadband, max_step=max_step, tag="[C]")
+      if out is None:
+        time.sleep(0.01)
+        continue
+      vis, _centered = out
+      if st.dead:
+        break
 
       if test:
-        vx = float(kf.x[2]) if kf is not None else 0.0
-        vy = float(kf.x[3]) if kf is not None else 0.0
+        vx = float(st.kf.x[2]) if st.kf is not None else 0.0
+        vy = float(st.kf.x[3]) if st.kf is not None else 0.0
         hud = (f"[C] ID={target_id} gain={gain:.2f} dead={deadband:.3f} "
-               f"lat={latency:.2f} stepmax={max_step:.1f} | ex={ex:+.3f} "
-               f"ey={ey:+.3f} v=({vx:+.2f},{vy:+.2f}) "
-               f"step=({step_yaw:+.1f},{step_pitch:+.1f})")
+               f"lat={latency:.2f} stepmax={max_step:.1f} | ex={st.ex:+.3f} "
+               f"ey={st.ey:+.3f} v=({vx:+.2f},{vy:+.2f}) "
+               f"step=({st.step_yaw:+.1f},{st.step_pitch:+.1f})")
       else:
-        hud = (f"[C] ID={target_id} yaw={yaw:+.1f} pitch={pitch:+.1f} "
-               f"miss={miss} | 滑条调参 t=测试 q=退出")
+        hud = (f"[C] ID={target_id} yaw={st.yaw:+.1f} pitch={st.pitch:+.1f} "
+               f"miss={st.miss} | 滑条调参 t=测试 q=退出")
       cv2.putText(vis, hud, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
                   (0, 255, 255), 2, cv2.LINE_AA)
       try:
@@ -1734,7 +2161,7 @@ def run_tracking_mode(gimbal: Gimbal, detector) -> None:
         test = not test
   finally:
     try:
-      gimbal.goto(yaw=yaw, pitch=pitch, wait=True, timeout=5.0,
+      gimbal.goto(yaw=st.yaw, pitch=st.pitch, wait=True, timeout=5.0,
                   tol=LOCK_TRAVEL_TOL)
     except Exception:
       gimbal.emergency_stop()
@@ -1742,7 +2169,7 @@ def run_tracking_mode(gimbal: Gimbal, detector) -> None:
     detector.thr = saved_thr
     close_preview(detector, "[C] 已退出平台锁定，预览已关闭")
 
-  print(f"[C] 退出跟踪：yaw={yaw:+.1f}° pitch={pitch:+.1f}°")
+  print(f"[C] 退出跟踪：yaw={st.yaw:+.1f}° pitch={st.pitch:+.1f}°")
 
 
 def run_manual_preview(gimbal: Gimbal, detector) -> None:
@@ -1939,7 +2366,7 @@ def main(argv: list[str] | None = None) -> int:
 
     while True:
       try:
-        input_str = input("模式： A[自主巡检] / B[指定锁定] / C[平台锁定] / X[手动预览] / Q[退出] > ")
+        input_str = input("模式： A[自主巡检] / B[指定锁定] / C[平台锁定] / D[遮挡重捕获] / X[手动预览] / Q[退出] > ")
       except (EOFError, KeyboardInterrupt):
         print()
         break
@@ -1950,12 +2377,15 @@ def main(argv: list[str] | None = None) -> int:
           run_locked_mode(gimbal, detector)
         case "C":
           run_tracking_mode(gimbal, detector)
+        case "D":
+          run_recapture_mode(gimbal, detector)
         case "X":
           run_manual_preview(gimbal, detector)
         case "Q" | "QUIT" | "EXIT":
           break
         case _:
-          print("未知输入：A 自主巡检 / B 指定锁定 / C 平台锁定 / X 手动预览 / Q 退出")
+          print("未知输入：A 自主巡检 / B 指定锁定 / C 平台锁定 / "
+                "D 遮挡重捕获 / X 手动预览 / Q 退出")
   return 0
 
 
